@@ -14,6 +14,7 @@ import discord
 from discord.ext import commands, tasks
 
 from config import settings
+from log_colors import LogColor
 
 log = logging.getLogger("sanpok.voice")
 
@@ -46,6 +47,7 @@ class Voice(commands.Cog):
                 if not members:
                     continue
                 entries = [(m.id, *self.bot.bonus_for(m)) for m in members]
+                bonus = {uid: (mult, label) for uid, mult, label in entries}
                 granted = await self.db.tick_voice(
                     guild.id,
                     entries,
@@ -55,9 +57,29 @@ class Voice(commands.Cog):
                 )
                 if granted:
                     log.info("[%s] 음챗 적립 %d명", guild.name, len(granted))
+                    if settings.log_voice:
+                        await self.send_voice_log(guild, granted, bonus)
             except Exception:
                 # 한 번 실패해도 다음 분에 계속 돌도록
                 log.exception("[%s] 음챗 적립 중 오류", guild.name)
+
+    async def send_voice_log(self, guild, granted: dict[int, int], bonus) -> None:
+        """이번 1분 동안 적립된 사람들을 메시지 하나로 묶어 로그 채널에 남긴다."""
+        lines = []
+        for uid, amount in granted.items():
+            mult, label = bonus.get(uid, (1.0, None))
+            extra = f" ({label} ×{mult:g})" if label else ""
+            lines.append(f"<@{uid}> **+{amount:,} P**{extra}")
+        # 임베드 설명은 4096자까지. 사람이 아주 많으면 뒤는 줄여서 보여준다
+        text = ""
+        for i, line in enumerate(lines):
+            if len(text) + len(line) + 30 > 4000:
+                text += f"…외 {len(lines) - i}명"
+                break
+            text += line + "\n"
+        await self.bot.send_log(
+            guild, f"🎙️ 음챗 적립 ({len(granted)}명)", text.rstrip(), LogColor.VOICE
+        )
 
     @tick.before_loop
     async def before_tick(self):

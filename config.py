@@ -54,6 +54,7 @@ class Settings:
     guild_id: int
     db_path: str
     log_channel_id: int
+    log_voice: bool        # 음챗 자동 적립도 로그 채널에 남길지
     # 음성채팅 적립
     voice_interval_min: int
     voice_points: int
@@ -69,6 +70,7 @@ settings = Settings(
     guild_id=_int("GUILD_ID", 0),
     db_path=os.getenv("DB_PATH", "sanpok.db"),
     log_channel_id=_int("LOG_CHANNEL_ID", 0),
+    log_voice=_int("LOG_VOICE", 1) != 0,
     voice_interval_min=_int("VOICE_INTERVAL_MIN", 10),
     voice_points=_int("VOICE_POINTS", 1),
     voice_daily_cap=_int("VOICE_DAILY_CAP", 0),

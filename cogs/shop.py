@@ -17,6 +17,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
+from log_colors import LogColor
 from db import InsufficientBalance, ShopItem, now_kst
 
 log = logging.getLogger("sanpok.shop")
@@ -195,7 +196,10 @@ class Shop(commands.Cog):
             try:
                 await member.add_roles(role, reason="재입장: 상점 기간제 역할 복구")
                 await self.bot.send_log(
-                    member.guild, "↩️ 기간제 역할 복구", f"{member.mention} {role.mention} ({fmt_date(g.expires_at)}까지)"
+                    member.guild,
+                    "↩️ 기간제 역할 복구",
+                    f"{member.mention} {role.mention} ({fmt_date(g.expires_at)}까지)",
+                    LogColor.ROLE,
                 )
             except discord.HTTPException:
                 log.exception("재입장 역할 복구 실패 (user=%s)", member.id)
@@ -345,7 +349,7 @@ class Shop(commands.Cog):
                     "⚠️ 구매 실패 → 환불",
                     f"{member.mention} **{item.name}** ({role.mention}) 역할 지급 실패, {item.price:,} P 환불\n"
                     "봇 역할 순서·권한을 확인해 주세요.",
-                    discord.Color.red(),
+                    LogColor.ERROR,
                 )
                 return "역할을 지급하지 못해서 포인트를 돌려드렸어요. 운영진에게 알려 주세요."
 
@@ -361,7 +365,7 @@ class Shop(commands.Cog):
             guild,
             f"🛒 {action}",
             f"{member.mention} **{item.name}** ({role.mention}) **{-item.price:+,} P** (잔액 {balance:,} P){period}",
-            discord.Color.gold(),
+            LogColor.SHOP,
         )
         return f"**{item.name}** {action} 완료! {role.mention}{period} (잔액 {balance:,} P)"
 
@@ -400,6 +404,7 @@ class Shop(commands.Cog):
                 "⌛ 기간 만료",
                 f"<@{g.user_id}> {role.mention if role else '(삭제된 역할)'} "
                 f"{'회수' if removed else '기록 정리 (서버에 없거나 이미 역할 없음)'}",
+                LogColor.ROLE,
             )
             if removed:
                 try:
@@ -471,7 +476,9 @@ class Shop(commands.Cog):
                 except discord.HTTPException:
                     pass
         await self.db.set_panel(guild.id, channel.id, message.id)
-        await self.bot.send_log(guild, "📌 상점 패널 게시", f"{interaction.user.mention} → {channel.mention}")
+        await self.bot.send_log(
+            guild, "📌 상점 패널 게시", f"{interaction.user.mention} → {channel.mention}", LogColor.SETTINGS
+        )
         await interaction.followup.send(f"{channel.mention}에 상점 패널을 올렸어요.", ephemeral=True)
 
     @admin.command(name="등록", description="역할을 상품으로 등록합니다. 이미 있는 역할이면 내용을 바꿉니다.")
@@ -506,6 +513,7 @@ class Shop(commands.Cog):
             interaction.guild,
             "🏷️ 상품 등록" if created else "🏷️ 상품 수정",
             f"{interaction.user.mention}: **{item.name}** ({role.mention}) {item.price:,} P · {period_text(item)}",
+            LogColor.SETTINGS,
         )
         msg = f"상품 **{item.name}** ({role.mention}, {item.price:,} P, {period_text(item)})을 {verb}."
         if await self.db.get_panel(interaction.guild_id) is None:
@@ -525,7 +533,7 @@ class Shop(commands.Cog):
         await interaction.response.defer(ephemeral=True)
         await self.refresh_panel(interaction.guild)
         await self.bot.send_log(
-            interaction.guild, "🗑️ 상품 판매 중단", f"{interaction.user.mention}: **{item.name}**"
+            interaction.guild, "🗑️ 상품 판매 중단", f"{interaction.user.mention}: **{item.name}**", LogColor.SETTINGS
         )
         await interaction.followup.send(f"**{item.name}** 판매를 중단했어요.", ephemeral=True)
 
@@ -557,6 +565,7 @@ class Shop(commands.Cog):
             interaction.guild,
             "♾️ 기간 해제",
             f"{interaction.user.mention}: {member.mention} {role.mention} → 봇이 자동 회수하지 않음",
+            LogColor.ROLE,
         )
         await interaction.response.send_message(
             f"{member.mention}님의 {role.mention} 기간 기록을 지웠어요. 이제 봇이 자동으로 회수하지 않아요.",

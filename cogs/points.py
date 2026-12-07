@@ -6,6 +6,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from log_colors import LogColor
 from config import settings
 from db import InsufficientBalance
 
@@ -135,7 +136,7 @@ class Points(commands.Cog):
             interaction.guild,
             "➕ 관리자 지급",
             f"{interaction.user.mention} → {member.mention} **{amount:+,} P** (잔액 {balance:,} P)\n사유: {memo or '-'}",
-            discord.Color.green(),
+            LogColor.ADMIN_GRANT,
         )
         await interaction.response.send_message(
             f"{member.mention}님에게 **{amount:,} P** 지급했어요. (잔액 {balance:,} P)",
@@ -165,7 +166,7 @@ class Points(commands.Cog):
             interaction.guild,
             "➖ 관리자 회수",
             f"{interaction.user.mention} → {member.mention} **{-amount:+,} P** (잔액 {balance:,} P)\n사유: {memo or '-'}",
-            discord.Color.orange(),
+            LogColor.ADMIN_REVOKE,
         )
         await interaction.response.send_message(
             f"{member.mention}님에게서 **{amount:,} P** 회수했어요. (잔액 {balance:,} P)",
