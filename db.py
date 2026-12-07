@@ -1,0 +1,507 @@
+"""포인트 장부 DB (SQLite).
+
+- accounts : 회원별 포인트 계정 (잔액, 음성 누적 분)
+- ledger   : 포인트 내역(원장). 모든 증감은 여기에 한 줄씩 남는다.
+- shop_items : 상점에서 파는 역할
+"""
+from __future__ import annotations
+
+import asyncio
+import sqlite3
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import datetime, time, timedelta
+from zoneinfo import ZoneInfo
+
+import aiosqlite
+
+KST = ZoneInfo("Asia/Seoul")
+
+SCHEMA = """
+PRAGMA journal_mode = WAL;
+
+CREATE TABLE IF NOT EXISTS accounts (
+    guild_id      INTEGER NOT NULL,
+    user_id       INTEGER NOT NULL,
+    balance       INTEGER NOT NULL DEFAULT 0 CHECK (balance >= 0),
+    voice_progress INTEGER NOT NULL DEFAULT 0,   -- 음챗 누적 (1분 = 100, 보너스 배율 반영)
+    created_at    TEXT    NOT NULL,
+    PRIMARY KEY (guild_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS ledger (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id      INTEGER NOT NULL,
+    user_id       INTEGER NOT NULL,
+    amount        INTEGER NOT NULL,
+    balance_after INTEGER NOT NULL,
+    reason        TEXT    NOT NULL,   -- voice / shop / refund / admin_grant / admin_revoke ...
+    memo          TEXT,
+    source_id     TEXT,               -- 중복 지급 방지용 (예: 나중에 윰미봇 결과 메시지 ID)
+    actor_id      INTEGER,            -- 관리자 지급·회수를 한 사람
+    created_at    TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ledger_user
+    ON ledger (guild_id, user_id, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ledger_source
+    ON ledger (guild_id, user_id, reason, source_id) WHERE source_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS shop_items (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id    INTEGER NOT NULL,
+    role_id     INTEGER NOT NULL,
+    name        TEXT    NOT NULL,
+    price       INTEGER NOT NULL CHECK (price > 0),
+    description TEXT,
+    duration_days INTEGER,            -- 기간제 상품(예: VIP 30일). NULL 이면 영구
+    active      INTEGER NOT NULL DEFAULT 1,
+    created_at  TEXT    NOT NULL,
+    UNIQUE (guild_id, role_id)
+);
+
+-- 상점에서 산 기간제 역할 (만료되면 봇이 회수)
+CREATE TABLE IF NOT EXISTS role_grants (
+    guild_id   INTEGER NOT NULL,
+    user_id    INTEGER NOT NULL,
+    role_id    INTEGER NOT NULL,
+    expires_at TEXT    NOT NULL,
+    notified   INTEGER NOT NULL DEFAULT 0,   -- 만료 임박 알림을 보냈는지
+    PRIMARY KEY (guild_id, user_id, role_id)
+);
+
+-- 상점 채널에 올린 상점 패널 메시지 (서버당 1개)
+CREATE TABLE IF NOT EXISTS shop_panels (
+    guild_id   INTEGER PRIMARY KEY,
+    channel_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL
+);
+"""
+
+
+def now_kst() -> datetime:
+    return datetime.now(KST).replace(microsecond=0)
+
+
+def now_iso() -> str:
+    return now_kst().isoformat()
+
+
+def today_start_iso() -> str:
+    return datetime.combine(now_kst().date(), time.min, tzinfo=KST).isoformat()
+
+
+class InsufficientBalance(Exception):
+    def __init__(self, balance: int):
+        super().__init__(f"잔액 부족 (현재 {balance})")
+        self.balance = balance
+
+
+class DuplicateSource(Exception):
+    """같은 출처(source_id)로 이미 지급된 경우."""
+
+
+@dataclass
+class Account:
+    guild_id: int
+    user_id: int
+    balance: int
+    voice_progress: int   # 1분 = 100
+    created_at: str
+
+
+@dataclass
+class LedgerEntry:
+    id: int
+    amount: int
+    balance_after: int
+    reason: str
+    memo: str | None
+    actor_id: int | None
+    created_at: str
+
+
+@dataclass
+class ShopItem:
+    id: int
+    guild_id: int
+    role_id: int
+    name: str
+    price: int
+    description: str | None
+    duration_days: int | None
+    active: bool
+
+
+@dataclass
+class RoleGrant:
+    guild_id: int
+    user_id: int
+    role_id: int
+    expires_at: str
+    notified: bool
+
+
+class Database:
+    def __init__(self, path: str):
+        self.path = path
+        self.conn: aiosqlite.Connection | None = None
+        self._lock = asyncio.Lock()
+
+    async def connect(self) -> None:
+        # isolation_level=None: 트랜잭션을 직접 BEGIN/COMMIT 으로 관리
+        self.conn = await aiosqlite.connect(self.path, isolation_level=None)
+        self.conn.row_factory = aiosqlite.Row
+        await self.conn.executescript(SCHEMA)
+        await self._migrate()
+
+    async def _migrate(self) -> None:
+        cur = await self.conn.execute("PRAGMA table_info(accounts)")
+        acc_cols = {r["name"] for r in await cur.fetchall()}
+        if "voice_progress" not in acc_cols:
+            await self.conn.execute(
+                "ALTER TABLE accounts ADD COLUMN voice_progress INTEGER NOT NULL DEFAULT 0"
+            )
+            if "voice_minutes" in acc_cols:
+                await self.conn.execute("UPDATE accounts SET voice_progress = voice_minutes * 100")
+        cur = await self.conn.execute("PRAGMA table_info(shop_items)")
+        cols = {r["name"] for r in await cur.fetchall()}
+        if "duration_days" not in cols:
+            await self.conn.execute("ALTER TABLE shop_items ADD COLUMN duration_days INTEGER")
+
+    async def close(self) -> None:
+        if self.conn is not None:
+            await self.conn.close()
+            self.conn = None
+
+    @asynccontextmanager
+    async def _tx(self):
+        """쓰기 트랜잭션. 한 번에 하나만 실행되도록 잠금."""
+        async with self._lock:
+            await self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+            except BaseException:
+                await self.conn.execute("ROLLBACK")
+                raise
+            else:
+                await self.conn.execute("COMMIT")
+
+    # ------------------------------------------------------------------ 계정
+
+    async def _ensure(self, guild_id: int, user_id: int) -> bool:
+        cur = await self.conn.execute(
+            "INSERT OR IGNORE INTO accounts (guild_id, user_id, created_at) VALUES (?, ?, ?)",
+            (guild_id, user_id, now_iso()),
+        )
+        return cur.rowcount == 1
+
+    async def ensure_account(self, guild_id: int, user_id: int) -> bool:
+        """계정이 없으면 만든다. 새로 만들었으면 True."""
+        async with self._tx():
+            return await self._ensure(guild_id, user_id)
+
+    async def ensure_accounts(self, guild_id: int, user_ids: list[int]) -> int:
+        """여러 명의 계정을 한 번에 만든다. 새로 만든 수를 돌려준다."""
+        created = 0
+        async with self._tx():
+            for uid in user_ids:
+                created += await self._ensure(guild_id, uid)
+        return created
+
+    async def get_account(self, guild_id: int, user_id: int) -> Account:
+        await self.ensure_account(guild_id, user_id)
+        cur = await self.conn.execute(
+            """SELECT guild_id, user_id, balance, voice_progress, created_at
+               FROM accounts WHERE guild_id = ? AND user_id = ?""",
+            (guild_id, user_id),
+        )
+        row = await cur.fetchone()
+        return Account(**dict(row))
+
+    # ------------------------------------------------------------------ 포인트 증감
+
+    async def _balance(self, guild_id: int, user_id: int) -> int:
+        cur = await self.conn.execute(
+            "SELECT balance FROM accounts WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
+        )
+        row = await cur.fetchone()
+        return row["balance"]
+
+    async def _apply(self, guild_id, user_id, amount, reason, memo, source_id, actor_id) -> int:
+        """트랜잭션 안에서 호출. 잔액 변경 + 내역 기록."""
+        await self._ensure(guild_id, user_id)
+        balance = await self._balance(guild_id, user_id)
+        new_balance = balance + amount
+        if new_balance < 0:
+            raise InsufficientBalance(balance)
+        await self.conn.execute(
+            "UPDATE accounts SET balance = ? WHERE guild_id = ? AND user_id = ?",
+            (new_balance, guild_id, user_id),
+        )
+        await self.conn.execute(
+            """INSERT INTO ledger
+               (guild_id, user_id, amount, balance_after, reason, memo, source_id, actor_id, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (guild_id, user_id, amount, new_balance, reason, memo, source_id, actor_id, now_iso()),
+        )
+        return new_balance
+
+    async def change_balance(
+        self,
+        guild_id: int,
+        user_id: int,
+        amount: int,
+        reason: str,
+        *,
+        memo: str | None = None,
+        source_id: str | None = None,
+        actor_id: int | None = None,
+    ) -> int:
+        """포인트를 더하거나(+) 뺀다(-). 바뀐 잔액을 돌려준다.
+
+        잔액이 모자라면 InsufficientBalance, 같은 source_id 로 이미 지급했으면 DuplicateSource.
+        """
+        try:
+            async with self._tx():
+                return await self._apply(guild_id, user_id, amount, reason, memo, source_id, actor_id)
+        except sqlite3.IntegrityError as e:
+            raise DuplicateSource() from e
+
+    async def history(self, guild_id: int, user_id: int, limit: int = 10) -> list[LedgerEntry]:
+        cur = await self.conn.execute(
+            """SELECT id, amount, balance_after, reason, memo, actor_id, created_at
+               FROM ledger WHERE guild_id = ? AND user_id = ?
+               ORDER BY id DESC LIMIT ?""",
+            (guild_id, user_id, limit),
+        )
+        return [LedgerEntry(**dict(r)) for r in await cur.fetchall()]
+
+    # ------------------------------------------------------------------ 음성채팅 적립
+
+    async def _earned_today(self, guild_id: int, user_id: int, reason: str) -> int:
+        cur = await self.conn.execute(
+            """SELECT COALESCE(SUM(amount), 0) AS total FROM ledger
+               WHERE guild_id = ? AND user_id = ? AND reason = ? AND created_at >= ?""",
+            (guild_id, user_id, reason, today_start_iso()),
+        )
+        return (await cur.fetchone())["total"]
+
+    async def tick_voice(
+        self,
+        guild_id: int,
+        members: list[tuple[int, float, str | None]],
+        *,
+        interval: int,
+        points: int,
+        daily_cap: int = 0,
+    ) -> dict[int, int]:
+        """음성채널에 있는 회원들의 누적을 1분어치 올린다.
+
+        members: [(user_id, 보너스 배율, 보너스 이름)] — 배율 2.0 이면 1분에 2분어치가 쌓인다.
+        누적이 interval 분에 닿을 때마다 points 만큼 지급하고 누적에서 interval 분을 뺀다.
+        daily_cap > 0 이면 하루 음성 포인트 상한을 넘지 않게 지급한다.
+        돌려주는 값: {user_id: 이번에 지급한 포인트}
+        """
+        granted: dict[int, int] = {}
+        if not members:
+            return granted
+        threshold = interval * 100
+        async with self._tx():
+            for uid, mult, label in members:
+                await self._ensure(guild_id, uid)
+                await self.conn.execute(
+                    "UPDATE accounts SET voice_progress = voice_progress + ? WHERE guild_id = ? AND user_id = ?",
+                    (max(0, round(mult * 100)), guild_id, uid),
+                )
+                cur = await self.conn.execute(
+                    "SELECT voice_progress FROM accounts WHERE guild_id = ? AND user_id = ?",
+                    (guild_id, uid),
+                )
+                times = (await cur.fetchone())["voice_progress"] // threshold
+                if times <= 0:
+                    continue
+                await self.conn.execute(
+                    "UPDATE accounts SET voice_progress = voice_progress - ? WHERE guild_id = ? AND user_id = ?",
+                    (times * threshold, guild_id, uid),
+                )
+                amount = points * times
+                if daily_cap > 0:
+                    earned = await self._earned_today(guild_id, uid, "voice")
+                    amount = max(0, min(amount, daily_cap - earned))
+                if amount <= 0:
+                    continue
+                memo = f"음성채팅 {interval}분" + (f" ({label} ×{mult:g})" if label else "")
+                await self._apply(guild_id, uid, amount, "voice", memo, None, None)
+                granted[uid] = amount
+        return granted
+
+    # ------------------------------------------------------------------ 상점
+
+    @staticmethod
+    def _item(row) -> ShopItem:
+        d = dict(row)
+        d.pop("created_at", None)
+        d["active"] = bool(d["active"])
+        return ShopItem(**d)
+
+    async def upsert_item(
+        self,
+        guild_id: int,
+        role_id: int,
+        name: str,
+        price: int,
+        description: str | None,
+        duration_days: int | None = None,
+    ) -> tuple[ShopItem, bool]:
+        """역할 상품을 등록한다. 이미 있던 역할이면 이름·가격·설명을 고치고 다시 판매한다.
+
+        돌려주는 값: (상품, 새로 등록했는지)
+        """
+        async with self._tx():
+            cur = await self.conn.execute(
+                "SELECT id FROM shop_items WHERE guild_id = ? AND role_id = ?", (guild_id, role_id)
+            )
+            existed = await cur.fetchone() is not None
+            await self.conn.execute(
+                """INSERT INTO shop_items
+                       (guild_id, role_id, name, price, description, duration_days, active, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+                   ON CONFLICT (guild_id, role_id) DO UPDATE SET
+                       name = excluded.name, price = excluded.price,
+                       description = excluded.description,
+                       duration_days = excluded.duration_days, active = 1""",
+                (guild_id, role_id, name, price, description, duration_days, now_iso()),
+            )
+            cur = await self.conn.execute(
+                "SELECT * FROM shop_items WHERE guild_id = ? AND role_id = ?", (guild_id, role_id)
+            )
+            item = self._item(await cur.fetchone())
+        return item, not existed
+
+    async def deactivate_item(self, guild_id: int, item_id: int) -> ShopItem | None:
+        async with self._tx():
+            cur = await self.conn.execute(
+                "UPDATE shop_items SET active = 0 WHERE guild_id = ? AND id = ? AND active = 1",
+                (guild_id, item_id),
+            )
+            if cur.rowcount == 0:
+                return None
+        return await self.get_item(guild_id, item_id, active_only=False)
+
+    async def list_items(self, guild_id: int) -> list[ShopItem]:
+        cur = await self.conn.execute(
+            "SELECT * FROM shop_items WHERE guild_id = ? AND active = 1 ORDER BY price, id",
+            (guild_id,),
+        )
+        return [self._item(r) for r in await cur.fetchall()]
+
+    async def get_item(self, guild_id: int, item_id: int, *, active_only: bool = True) -> ShopItem | None:
+        sql = "SELECT * FROM shop_items WHERE guild_id = ? AND id = ?"
+        if active_only:
+            sql += " AND active = 1"
+        cur = await self.conn.execute(sql, (guild_id, item_id))
+        row = await cur.fetchone()
+        return self._item(row) if row else None
+
+    # ------------------------------------------------------------------ 상점 패널
+
+    async def get_panel(self, guild_id: int) -> tuple[int, int] | None:
+        """(channel_id, message_id)"""
+        cur = await self.conn.execute(
+            "SELECT channel_id, message_id FROM shop_panels WHERE guild_id = ?", (guild_id,)
+        )
+        row = await cur.fetchone()
+        return (row["channel_id"], row["message_id"]) if row else None
+
+    async def set_panel(self, guild_id: int, channel_id: int, message_id: int) -> None:
+        async with self._tx():
+            await self.conn.execute(
+                """INSERT INTO shop_panels (guild_id, channel_id, message_id) VALUES (?, ?, ?)
+                   ON CONFLICT (guild_id) DO UPDATE SET
+                       channel_id = excluded.channel_id, message_id = excluded.message_id""",
+                (guild_id, channel_id, message_id),
+            )
+
+    async def delete_panel(self, guild_id: int) -> None:
+        async with self._tx():
+            await self.conn.execute("DELETE FROM shop_panels WHERE guild_id = ?", (guild_id,))
+
+    # ------------------------------------------------------------------ 기간제 역할
+
+    @staticmethod
+    def _grant(row) -> RoleGrant:
+        d = dict(row)
+        d["notified"] = bool(d["notified"])
+        return RoleGrant(**d)
+
+    async def get_grant(self, guild_id: int, user_id: int, role_id: int) -> RoleGrant | None:
+        cur = await self.conn.execute(
+            "SELECT * FROM role_grants WHERE guild_id = ? AND user_id = ? AND role_id = ?",
+            (guild_id, user_id, role_id),
+        )
+        row = await cur.fetchone()
+        return self._grant(row) if row else None
+
+    async def list_grants(self, guild_id: int, user_id: int) -> list[RoleGrant]:
+        cur = await self.conn.execute(
+            "SELECT * FROM role_grants WHERE guild_id = ? AND user_id = ? ORDER BY expires_at",
+            (guild_id, user_id),
+        )
+        return [self._grant(r) for r in await cur.fetchall()]
+
+    async def extend_grant(
+        self, guild_id: int, user_id: int, role_id: int, days: int, *, from_now: bool = False
+    ) -> str:
+        """기간을 days 일 늘린다. 아직 안 끝난 기간이 있으면 그 끝에서부터, 없으면 지금부터.
+
+        from_now=True 면 남은 기간을 무시하고 지금부터 계산. 새 만료 시각(ISO)을 돌려준다.
+        """
+        async with self._tx():
+            cur = await self.conn.execute(
+                "SELECT expires_at FROM role_grants WHERE guild_id = ? AND user_id = ? AND role_id = ?",
+                (guild_id, user_id, role_id),
+            )
+            row = await cur.fetchone()
+            start = now_kst()
+            if row and not from_now:
+                current = datetime.fromisoformat(row["expires_at"])
+                if current > start:
+                    start = current
+            expires = (start + timedelta(days=days)).isoformat()
+            await self.conn.execute(
+                """INSERT INTO role_grants (guild_id, user_id, role_id, expires_at, notified)
+                   VALUES (?, ?, ?, ?, 0)
+                   ON CONFLICT (guild_id, user_id, role_id) DO UPDATE SET
+                       expires_at = excluded.expires_at, notified = 0""",
+                (guild_id, user_id, role_id, expires),
+            )
+        return expires
+
+    async def delete_grant(self, guild_id: int, user_id: int, role_id: int) -> bool:
+        async with self._tx():
+            cur = await self.conn.execute(
+                "DELETE FROM role_grants WHERE guild_id = ? AND user_id = ? AND role_id = ?",
+                (guild_id, user_id, role_id),
+            )
+            return cur.rowcount > 0
+
+    async def expired_grants(self) -> list[RoleGrant]:
+        cur = await self.conn.execute(
+            "SELECT * FROM role_grants WHERE expires_at <= ?", (now_iso(),)
+        )
+        return [self._grant(r) for r in await cur.fetchall()]
+
+    async def grants_to_notify(self, within_days: int) -> list[RoleGrant]:
+        limit = (now_kst() + timedelta(days=within_days)).isoformat()
+        cur = await self.conn.execute(
+            "SELECT * FROM role_grants WHERE notified = 0 AND expires_at > ? AND expires_at <= ?",
+            (now_iso(), limit),
+        )
+        return [self._grant(r) for r in await cur.fetchall()]
+
+    async def mark_notified(self, guild_id: int, user_id: int, role_id: int) -> None:
+        async with self._tx():
+            await self.conn.execute(
+                "UPDATE role_grants SET notified = 1 WHERE guild_id = ? AND user_id = ? AND role_id = ?",
+                (guild_id, user_id, role_id),
+            )
