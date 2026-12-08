@@ -4,7 +4,7 @@
 - 봇이 REFRESH_MINUTES 분마다 순위를 다시 계산해서, 바뀐 게 있으면 그 메시지를 고친다
 - 보유 포인트(지금 잔액) TOP 20 을 보여준다
 - 📊 내 순위 버튼: 누른 사람에게만 "전체 N명 중 M위"를 보여준다 (TOP 20 밖이어도 확인 가능)
-- 서버를 나간 회원과 봇, 이름에 제외 단어(RANKING_EXCLUDE_NAMES, 기본: 지인·부계정)가 있는 회원은 빠진다
+- 서버를 나간 회원과 봇, 제외 역할(RANKING_EXCLUDE_ROLE_IDS: 지인·부계정 등)이 있는 회원은 빠진다
 - 포인트가 같으면 지금 점수에 먼저 도달한 사람이 앞 (순위 번호는 1, 2, 3 ... 순서대로)
 - 버튼은 봇을 껐다 켜도 계속 동작한다 (DynamicItem)
 """
@@ -29,19 +29,14 @@ Entry = tuple[int, discord.Member, int]  # (순위, 회원, 포인트)
 
 
 def excluded(member: discord.Member) -> bool:
-    """이름(서버 별명·사용자명)에 RANKING_EXCLUDE_NAMES 의 단어가 들어 있으면 랭킹에서 뺀다.
-
-    TODO(예정): 서버에 '지인'·'부계정' 역할이 생기면 이름 대신 역할로 판단하도록 바꾼다.
-    (역할 ID를 .env 로 받아 member.roles 에 있는지 확인)
-    """
-    names = f"{member.display_name} {member.name}"
-    return any(word in names for word in settings.ranking_exclude_words)
+    """RANKING_EXCLUDE_ROLE_IDS 의 역할(지인·부계정 등)이 있으면 랭킹에서 뺀다."""
+    return any(role.id in settings.ranking_exclude_role_ids for role in member.roles)
 
 
 def ranked(rows: list[tuple[int, int]], guild: discord.Guild) -> list[Entry]:
     """[(user_id, 포인트)] → [(순위, 회원, 포인트)]
 
-    서버에 있는 회원만, 제외 단어가 이름에 없는 회원만 남긴다.
+    서버에 있는 회원만, 제외 역할이 없는 회원만 남긴다.
     순위는 1, 2, 3 ... 순서대로 (동점 순서는 balance_board 가 정함: 먼저 도달한 사람이 앞).
     """
     result: list[Entry] = []
@@ -90,7 +85,7 @@ class MyRankButton(discord.ui.DynamicItem[discord.ui.Button], template=r"ranking
         board = await get_ranking(interaction).board(interaction.guild)
         mine = find(board, interaction.user.id)
         if excluded(interaction.user):
-            text = "📊 이름에 랭킹 제외 단어가 있어서 랭킹에 나오지 않아요. (포인트는 그대로 쌓여요)"
+            text = "📊 랭킹 제외 역할(지인·부계정 등)이 있어서 랭킹에 나오지 않아요. (포인트는 그대로 쌓여요)"
         elif mine:
             text = f"📊 내 순위: 전체 {len(board)}명 중 **{mine[0]}위** · {mine[2]:,} P"
         else:
