@@ -35,6 +35,14 @@ def _role_multipliers(name: str) -> dict[int, float]:
     return result
 
 
+def _word_list(name: str, default: str) -> tuple[str, ...]:
+    """'단어,단어' → ('단어', '단어'). 설정이 아예 없으면 default, 빈 값이면 없음."""
+    value = os.getenv(name)
+    if value is None:
+        value = default
+    return tuple(w.strip() for w in value.split(",") if w.strip())
+
+
 def _int_list(name: str) -> frozenset[int]:
     """'ID,ID' → {ID}. 숫자가 아닌 항목은 건너뛰고 경고를 남긴다."""
     result: set[int] = set()
@@ -55,6 +63,7 @@ class Settings:
     db_path: str
     log_channel_id: int
     log_voice: bool        # 음챗 자동 적립도 로그 채널에 남길지
+    ranking_exclude_words: tuple[str, ...]  # 이름에 이 단어가 있으면 랭킹에서 뺌
     # 음성채팅 적립
     voice_interval_min: int
     voice_points: int
@@ -71,6 +80,7 @@ settings = Settings(
     db_path=os.getenv("DB_PATH", "sanpok.db"),
     log_channel_id=_int("LOG_CHANNEL_ID", 0),
     log_voice=_int("LOG_VOICE", 1) != 0,
+    ranking_exclude_words=_word_list("RANKING_EXCLUDE_NAMES", "지인,부계정"),
     voice_interval_min=_int("VOICE_INTERVAL_MIN", 10),
     voice_points=_int("VOICE_POINTS", 1),
     voice_daily_cap=_int("VOICE_DAILY_CAP", 0),

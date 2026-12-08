@@ -436,11 +436,17 @@ class Database:
     # ------------------------------------------------------------------ 랭킹
 
     async def balance_board(self, guild_id: int) -> list[tuple[int, int]]:
-        """보유 포인트 순위. [(user_id, 잔액)] 잔액 많은 순 (0P 제외)."""
+        """보유 포인트 순위. [(user_id, 잔액)] 잔액 많은 순 (0P 제외).
+
+        잔액이 같으면 지금 점수에 먼저 도달한 사람(마지막 포인트 변동이 더 이른 사람)이 앞.
+        """
         cur = await self.conn.execute(
-            """SELECT user_id, balance FROM accounts
-               WHERE guild_id = ? AND balance > 0
-               ORDER BY balance DESC, user_id""",
+            """SELECT a.user_id, a.balance,
+                      (SELECT MAX(l.id) FROM ledger l
+                        WHERE l.guild_id = a.guild_id AND l.user_id = a.user_id) AS last_change
+               FROM accounts a
+               WHERE a.guild_id = ? AND a.balance > 0
+               ORDER BY a.balance DESC, last_change, a.user_id""",
             (guild_id,),
         )
         return [(r["user_id"], r["balance"]) for r in await cur.fetchall()]
