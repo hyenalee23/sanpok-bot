@@ -97,17 +97,6 @@ def today_start_iso() -> str:
     return datetime.combine(now_kst().date(), time.min, tzinfo=KST).isoformat()
 
 
-def month_start_iso() -> str:
-    """이번 달 1일 0시 (한국 시간)."""
-    return datetime.combine(now_kst().date().replace(day=1), time.min, tzinfo=KST).isoformat()
-
-
-# "번 포인트"로 치는 내역. 상점 구매(쓴 것)와 환불(돌려받은 것)은 빠진다.
-# 관리자 회수는 잘못 준 걸 되돌리는 경우가 많아서 빼 준다(마이너스로 더함).
-# 앞으로 내전·외전·이벤트 적립을 붙이면 여기에 reason 을 추가한다.
-EARN_REASONS = ("voice", "admin_grant", "admin_revoke")
-
-
 class InsufficientBalance(Exception):
     def __init__(self, balance: int):
         super().__init__(f"잔액 부족 (현재 {balance})")
@@ -455,18 +444,6 @@ class Database:
             (guild_id,),
         )
         return [(r["user_id"], r["balance"]) for r in await cur.fetchall()]
-
-    async def earned_board(self, guild_id: int, since_iso: str) -> list[tuple[int, int]]:
-        """since_iso 이후에 번 포인트 순위. [(user_id, 합계)] 많은 순 (0P 이하 제외)."""
-        marks = ",".join("?" * len(EARN_REASONS))
-        cur = await self.conn.execute(
-            f"""SELECT user_id, SUM(amount) AS total FROM ledger
-                WHERE guild_id = ? AND created_at >= ? AND reason IN ({marks})
-                GROUP BY user_id HAVING total > 0
-                ORDER BY total DESC, user_id""",
-            (guild_id, since_iso, *EARN_REASONS),
-        )
-        return [(r["user_id"], r["total"]) for r in await cur.fetchall()]
 
     async def get_ranking_panel(self, guild_id: int) -> tuple[int, int] | None:
         """(channel_id, message_id)"""

@@ -2,10 +2,8 @@
 
 - 관리자가 /랭킹관리 게시 로 랭킹 채널에 랭킹 패널을 올린다 (누구나 볼 수 있음)
 - 봇이 REFRESH_MINUTES 분마다 순위를 다시 계산해서, 바뀐 게 있으면 그 메시지를 고친다
-- 두 가지 순위를 보여준다
-  - 💰 보유 포인트: 지금 잔액 (상점에서 쓰면 줄어듦)
-  - 📈 이번 달 획득: 이번 달에 번 포인트 (써도 안 줄어듦 → 활동 순위)
-- 📊 내 순위 버튼: 누른 사람에게만 내 순위를 보여준다 (TOP 10 밖이어도 확인 가능)
+- 보유 포인트(지금 잔액) TOP 20 을 보여준다
+- 📊 내 순위 버튼: 누른 사람에게만 "전체 N명 중 M위"를 보여준다 (TOP 20 밖이어도 확인 가능)
 - 서버를 나간 회원과 봇은 순위에서 빠진다
 - 버튼은 봇을 껐다 켜도 계속 동작한다 (DynamicItem)
 """
@@ -15,14 +13,13 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from db import month_start_iso, now_kst
 from log_colors import LogColor
 
 log = logging.getLogger("sanpok.ranking")
 
 ADMIN_PERMS = discord.Permissions(manage_guild=True)
 
-TOP_N = 10            # 패널에 보여줄 인원
+TOP_N = 20            # 패널에 보여줄 인원
 REFRESH_MINUTES = 5   # 몇 분마다 순위를 다시 계산할지
 MEDALS = ("🥇", "🥈", "🥉")
 
@@ -80,22 +77,13 @@ class MyRankButton(discord.ui.DynamicItem[discord.ui.Button], template=r"ranking
         return cls()
 
     async def callback(self, interaction: discord.Interaction):
-        cog = get_ranking(interaction)
-        balance, month = await cog.boards(interaction.guild)
-        uid = interaction.user.id
-
-        mine = find(balance, uid)
+        board = await get_ranking(interaction).board(interaction.guild)
+        mine = find(board, interaction.user.id)
         if mine:
-            line1 = f"💰 보유 포인트: **{mine[0]}위** · {mine[2]:,} P (전체 {len(balance)}명)"
+            text = f"📊 내 순위: 전체 {len(board)}명 중 **{mine[0]}위** · {mine[2]:,} P"
         else:
-            line1 = "💰 보유 포인트: 아직 순위 없음 (0 P)"
-        mine = find(month, uid)
-        month_name = f"{now_kst().month}월 획득"
-        if mine:
-            line2 = f"📈 {month_name}: **{mine[0]}위** · {mine[2]:,} P (전체 {len(month)}명)"
-        else:
-            line2 = f"📈 {month_name}: 아직 순위 없음"
-        await interaction.response.send_message(f"{line1}\n{line2}", ephemeral=True)
+            text = "📊 아직 포인트가 없어서 순위가 없어요. 음성채팅에 들어가면 포인트가 쌓여요!"
+        await interaction.response.send_message(text, ephemeral=True)
 
 
 class Ranking(commands.Cog):
@@ -115,32 +103,23 @@ class Ranking(commands.Cog):
 
     # ---------------------------------------------------------------- 패널
 
-    async def boards(self, guild: discord.Guild) -> tuple[list[Entry], list[Entry]]:
-        """(보유 포인트 순위, 이번 달 획득 순위)"""
-        balance = ranked(await self.db.balance_board(guild.id), guild)
-        month = ranked(await self.db.earned_board(guild.id, month_start_iso()), guild)
-        return balance, month
+    async def board(self, guild: discord.Guild) -> list[Entry]:
+        """보유 포인트 순위 (포인트가 있는 회원 전체)."""
+        return ranked(await self.db.balance_board(guild.id), guild)
 
     async def build_panel(self, guild: discord.Guild) -> tuple[discord.Embed, discord.ui.View, dict]:
         """(임베드, 버튼, 비교용 내용). 비교용 내용에는 갱신 시각이 빠져 있다."""
-        balance, month = await self.boards(guild)
+        board = await self.board(guild)
+        # 순위 목록은 본문(최대 4096자)에 넣는다. 필드는 1024자까지라 20명이면 넘칠 수 있음
         embed = discord.Embed(
-            title="🏆 롤이방 포인트 랭킹",
-            description="음성채팅에 있으면 포인트가 쌓여요. 순위가 바뀌면 자동으로 갱신돼요.",
+            title=f"🏆 롤이방 포인트 랭킹 TOP {TOP_N}",
+            description=board_text(board),
             color=discord.Color.gold(),
         )
-        embed.add_field(name=f"💰 보유 포인트 TOP {TOP_N}", value=board_text(balance), inline=False)
-        embed.add_field(
-            name=f"📈 {now_kst().month}월 획득 TOP {TOP_N}", value=board_text(month), inline=False
-        )
-        embed.add_field(
-            name="​",
-            value="**보유** = 지금 가진 포인트 (상점에서 쓰면 줄어요)\n"
-            "**획득** = 이번 달에 번 포인트 (써도 안 줄어요)",
-            inline=False,
-        )
         signature = embed.to_dict()
-        embed.set_footer(text="📊 내 순위 버튼으로 TOP 10 밖 순위도 볼 수 있어요 · 마지막 갱신")
+        embed.set_footer(
+            text=f"순위가 바뀌면 자동으로 갱신돼요 · 📊 내 순위 버튼으로 {TOP_N}위 밖 순위도 확인 · 마지막 갱신"
+        )
         embed.timestamp = discord.utils.utcnow()
 
         view = discord.ui.View(timeout=None)
