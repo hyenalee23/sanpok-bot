@@ -29,7 +29,11 @@ Entry = tuple[int, discord.Member, int]  # (순위, 회원, 포인트)
 
 
 def excluded(member: discord.Member) -> bool:
-    """이름(서버 별명·사용자명)에 RANKING_EXCLUDE_NAMES 의 단어가 들어 있으면 랭킹에서 뺀다."""
+    """이름(서버 별명·사용자명)에 RANKING_EXCLUDE_NAMES 의 단어가 들어 있으면 랭킹에서 뺀다.
+
+    TODO(예정): 서버에 '지인'·'부계정' 역할이 생기면 이름 대신 역할로 판단하도록 바꾼다.
+    (역할 ID를 .env 로 받아 member.roles 에 있는지 확인)
+    """
     names = f"{member.display_name} {member.name}"
     return any(word in names for word in settings.ranking_exclude_words)
 
