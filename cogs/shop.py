@@ -1,4 +1,8 @@
-"""3. 포인트 소모: 상점 채널의 상점 패널에서 역할 구매 (VIP 구매권 등).
+"""3. 포인트 소모: 상점 채널의 상점 패널에서 상품 구매.
+
+상품은 두 종류다.
+- 역할 상품(role): 사면 역할을 바로 지급 (VIP 등)
+- 사용권(inventory): 사면 🎒 인벤토리에 보관했다가 원할 때 꺼내 씀 (밴픽방어권 등, cogs/inventory.py)
 
 - 관리자가 /상점관리 게시 로 상점 채널에 패널(상품 목록 + 구매 버튼)을 올린다
 - 상품을 등록·수정·삭제하면 패널이 자동으로 갱신된다
@@ -17,6 +21,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
+from cogs.inventory import MyInventoryButton
 from log_colors import LogColor
 from db import InsufficientBalance, ShopItem, now_kst
 
@@ -24,8 +29,8 @@ log = logging.getLogger("sanpok.shop")
 
 ADMIN_PERMS = discord.Permissions(manage_guild=True)
 
-# 버튼은 메시지당 최대 25개. "내 포인트" 버튼 1개를 빼고 상품은 24개까지 패널에 표시
-MAX_PANEL_ITEMS = 24
+# 패널(컴포넌트 V2)은 한 메시지에 부품 40개까지. 상품 1개가 부품 3개(칸·글·버튼)를 써서 10개까지 표시
+MAX_PANEL_ITEMS = 10
 
 # 기간제 역할 만료 며칠 전에 DM 알림을 보낼지
 NOTIFY_BEFORE_DAYS = 3
@@ -51,6 +56,8 @@ def fmt_date(iso: str) -> str:
 
 
 def period_text(item: ShopItem) -> str:
+    if item.is_inventory:
+        return "🎒 사용권"
     return f"{item.duration_days}일" if item.duration_days else "영구"
 
 
@@ -89,7 +96,7 @@ class BuyButton(discord.ui.DynamicItem[discord.ui.Button], template=r"shop:buy:(
             discord.ui.Button(
                 label=label[:80],
                 style=discord.ButtonStyle.primary,
-                emoji="🛒",
+                emoji="🎟️",
                 custom_id=f"shop:buy:{item_id}",
             )
         )
@@ -168,6 +175,7 @@ class Shop(commands.Cog):
         self.db = bot.db
         # 구매 처리 중인 (서버, 회원). 확인 창을 여러 개 띄워 동시에 눌러도 한 번에 하나만 처리
         self._buying: set[tuple[int, int]] = set()
+        self._panel_warned = False  # 패널 갱신 실패 알림을 한 번만 보내기 위한 표시
 
     async def cog_load(self):
         # 봇이 재시작돼도 예전 패널의 버튼이 동작하도록 등록
@@ -206,39 +214,49 @@ class Shop(commands.Cog):
 
     # ---------------------------------------------------------------- 패널
 
-    async def build_panel(self, guild: discord.Guild) -> tuple[discord.Embed, discord.ui.View]:
+    def item_text(self, guild: discord.Guild, item: ShopItem) -> str:
+        if item.is_inventory:
+            lines = [f"**{item.name}** — {item.price:,} P", "🎒 인벤토리에 보관돼요. 원할 때 꺼내 쓰세요"]
+        else:
+            role = guild.get_role(item.role_id)
+            role_text = role.mention if role else "(삭제된 역할)"
+            lines = [f"**{item.name}** — {item.price:,} P · {period_text(item)}", role_text]
+            if item.duration_days:
+                lines[1] += " · 기간 중 또 사면 연장"
+        if item.description:
+            lines.append(item.description)
+        return "\n".join(lines)
+
+    async def build_panel(self, guild: discord.Guild) -> discord.ui.LayoutView:
+        """상점 패널 (컴포넌트 V2): 상품마다 설명 옆에 구매 버튼이 붙는다."""
         items = await self.db.list_items(guild.id)
-        embed = discord.Embed(
-            title="🛒 롤이방 상점",
-            description="버튼을 누르면 포인트로 구매할 수 있어요. 산 역할은 바로 지급돼요.",
-            color=discord.Color.gold(),
-        )
-        view = discord.ui.View(timeout=None)
+        box = discord.ui.Container(accent_colour=discord.Color.gold())
+        box.add_item(discord.ui.TextDisplay("## 🛒 롤이방 상점\n버튼을 누르면 포인트로 구매할 수 있어요."))
+        box.add_item(discord.ui.Separator())
 
         shown = items[:MAX_PANEL_ITEMS]
         if not shown:
-            embed.add_field(name="준비 중", value="아직 등록된 상품이 없어요.", inline=False)
+            box.add_item(discord.ui.TextDisplay("아직 등록된 상품이 없어요."))
         for item in shown:
-            role = guild.get_role(item.role_id)
-            role_text = role.mention if role else "(삭제된 역할)"
-            extra = "\n기간 중에 또 사면 기간이 연장돼요." if item.duration_days else ""
-            desc = f"\n{item.description}" if item.description else ""
-            embed.add_field(
-                name=f"{item.name} — {item.price:,} P · {period_text(item)}",
-                value=f"{role_text}{desc}{extra}",
-                inline=False,
+            box.add_item(
+                discord.ui.Section(
+                    discord.ui.TextDisplay(self.item_text(guild, item)),
+                    accessory=BuyButton(item.id),
+                )
             )
-            view.add_item(BuyButton(item.id, f"{item.name} · {item.price:,}P"))
         if len(items) > MAX_PANEL_ITEMS:
-            embed.add_field(
-                name="⚠️ 표시 한도 초과",
-                value=f"상품은 {MAX_PANEL_ITEMS}개까지만 보여요. 판매 중인 상품 {len(items)}개 중 일부를 정리해 주세요.",
-                inline=False,
+            box.add_item(
+                discord.ui.TextDisplay(
+                    f"⚠️ 표시 한도 초과: 상품은 {MAX_PANEL_ITEMS}개까지만 보여요. "
+                    f"판매 중인 상품 {len(items)}개 중 일부를 정리해 주세요."
+                )
             )
 
-        view.add_item(MyPointsButton())
-        embed.set_footer(text="💰 내 포인트 버튼으로 잔액과 남은 기간을 확인할 수 있어요")
-        return embed, view
+        box.add_item(discord.ui.Separator())
+        box.add_item(discord.ui.ActionRow(MyPointsButton(), MyInventoryButton()))
+        view = discord.ui.LayoutView(timeout=None)
+        view.add_item(box)
+        return view
 
     async def refresh_panel(self, guild: discord.Guild) -> None:
         """올려 둔 상점 패널을 최신 상품 목록으로 고친다. 패널이 지워졌으면 기록을 지운다."""
@@ -250,13 +268,25 @@ class Shop(commands.Cog):
         if channel is None:
             await self.db.delete_panel(guild.id)
             return
-        embed, view = await self.build_panel(guild)
+        view = await self.build_panel(guild)
         try:
-            await channel.get_partial_message(message_id).edit(embed=embed, view=view)
+            # 예전(임베드) 패널이면 내용·임베드를 비우고 새 형식으로 바꾼다
+            await channel.get_partial_message(message_id).edit(content=None, embed=None, view=view)
         except discord.NotFound:
             await self.db.delete_panel(guild.id)
         except discord.HTTPException:
+            # 예전 형식 패널을 새 형식으로 못 바꾼 경우 등. 새로 올리면 해결된다
             log.exception("[%s] 상점 패널 갱신 실패", guild.name)
+            if not self._panel_warned:
+                self._panel_warned = True
+                await self.bot.send_log(
+                    guild,
+                    "⚠️ 상점 패널 갱신 실패",
+                    "상점 패널을 고치지 못했어요. `/상점관리 게시`로 패널을 다시 올려 주세요.",
+                    LogColor.ERROR,
+                )
+        else:
+            self._panel_warned = False
 
     # ---------------------------------------------------------------- 구매
 
@@ -265,6 +295,8 @@ class Shop(commands.Cog):
         item = await self.db.get_item(guild.id, item_id)
         if item is None:
             return None, None, False, "판매가 끝난 상품이에요."
+        if item.is_inventory:
+            return item, None, False, None  # 사용권은 몇 장이든 살 수 있다
         role = guild.get_role(item.role_id)
         if role is None:
             return item, None, False, "이 상품의 역할이 삭제됐어요. 운영진에게 알려 주세요."
@@ -294,6 +326,21 @@ class Shop(commands.Cog):
             return await interaction.response.send_message(problem, ephemeral=True)
         acc = await self.db.get_account(guild.id, member.id)
         after = acc.balance - item.price
+
+        if item.is_inventory:
+            held = await self.db.held_count(guild.id, member.id, item.id)
+            lines = [
+                f"**{item.name}** · 🎒 인벤토리 보관",
+                f"가격 **{item.price:,} P** · 내 잔액 {acc.balance:,} P",
+                f"지금 {held}장 갖고 있어요.",
+            ]
+            if after < 0:
+                lines.append(f"포인트가 {-after:,} P 모자라요.")
+                return await interaction.response.send_message("\n".join(lines), ephemeral=True)
+            lines.append(f"구매하면 잔액은 {after:,} P가 돼요. 구매할까요?")
+            return await interaction.response.send_message(
+                "\n".join(lines), view=ConfirmView(item_id), ephemeral=True
+            )
 
         lines = [
             f"**{item.name}** ({role.mention}) · {period_text(item)}",
@@ -327,6 +374,8 @@ class Shop(commands.Cog):
         item, role, extending, problem = await self.check_item(guild, member, item_id)
         if problem:
             return problem
+        if item.is_inventory:
+            return await self._purchase_inventory(guild, member, item)
 
         # 먼저 포인트를 빼고(잔액 확인 포함), 역할 지급에 실패하면 환불
         try:
@@ -368,6 +417,21 @@ class Shop(commands.Cog):
             LogColor.SHOP,
         )
         return f"**{item.name}** {action} 완료! {role.mention}{period} (잔액 {balance:,} P)"
+
+    async def _purchase_inventory(self, guild: discord.Guild, member: discord.Member, item: ShopItem) -> str:
+        # 포인트 차감과 인벤토리 추가는 한 번에 (하나만 되는 일이 없도록)
+        try:
+            balance, held = await self.db.purchase_inventory(guild.id, member.id, item)
+        except InsufficientBalance as e:
+            return f"포인트가 모자라요. **{item.name}**은 {item.price:,} P, 내 잔액은 {e.balance:,} P예요."
+        log.info("[%s] 사용권 구매: user=%s item=%s held=%s", guild.name, member.id, item.name, held)
+        await self.bot.send_log(
+            guild,
+            "🛒 구매",
+            f"{member.mention} **{item.name}** **{-item.price:+,} P** (보유 {held}장 · 잔액 {balance:,} P)",
+            LogColor.SHOP,
+        )
+        return f"**{item.name}** 구매 완료! 🎒 인벤토리에 보관했어요 (보유 {held}장 · 잔액 {balance:,} P)"
 
     # ---------------------------------------------------------------- 기간 만료
 
@@ -456,15 +520,16 @@ class Shop(commands.Cog):
         if not isinstance(channel, discord.TextChannel):
             return await interaction.response.send_message("텍스트 채널을 골라 주세요.", ephemeral=True)
         perms = channel.permissions_for(guild.me)
-        if not (perms.view_channel and perms.send_messages and perms.embed_links):
+        if not (perms.view_channel and perms.send_messages):
             return await interaction.response.send_message(
-                f"봇이 {channel.mention}에 메시지를 보낼 수 없어요. (채널 보기·메시지 보내기·링크 첨부 권한 필요)",
+                f"봇이 {channel.mention}에 메시지를 보낼 수 없어요. (채널 보기·메시지 보내기 권한 필요)",
                 ephemeral=True,
             )
 
         await interaction.response.defer(ephemeral=True)
-        embed, view = await self.build_panel(guild)
-        message = await channel.send(embed=embed, view=view)
+        view = await self.build_panel(guild)
+        # 패널에 역할 멘션이 있어도 알림이 가지 않게
+        message = await channel.send(view=view, allowed_mentions=discord.AllowedMentions.none())
 
         # 예전 패널 지우기
         old = await self.db.get_panel(guild.id)
@@ -522,7 +587,46 @@ class Shop(commands.Cog):
             msg += f"\n⚠️ 패널에는 상품이 {MAX_PANEL_ITEMS}개까지만 보여요."
         await interaction.followup.send(msg, ephemeral=True)
 
-    @admin.command(name="삭제", description="상품 판매를 중단합니다. (이미 산 사람의 역할·기간은 그대로)")
+    @admin.command(
+        name="사용권등록",
+        description="인벤토리에 보관하는 사용권(예: 밴픽방어권)을 상품으로 등록합니다. 같은 이름이면 내용을 바꿉니다.",
+    )
+    @app_commands.rename(name="이름", price="가격", description="설명")
+    @app_commands.describe(
+        name="사용권 이름 (예: 밴픽방어권)",
+        price="가격 (포인트)",
+        description="상점에 보일 짧은 설명",
+    )
+    async def register_ticket(
+        self,
+        interaction: discord.Interaction,
+        name: app_commands.Range[str, 1, 50],
+        price: app_commands.Range[int, 1, 10_000_000],
+        description: app_commands.Range[str, 1, 100] | None = None,
+    ):
+        await interaction.response.defer(ephemeral=True)
+        item, created = await self.db.upsert_inventory_item(
+            interaction.guild_id, name.strip(), price, description
+        )
+        await self.refresh_panel(interaction.guild)
+        await self.bot.send_log(
+            interaction.guild,
+            "🏷️ 상품 등록" if created else "🏷️ 상품 수정",
+            f"{interaction.user.mention}: **{item.name}** (🎒 사용권) {item.price:,} P",
+            LogColor.SETTINGS,
+        )
+        verb = "등록했어요" if created else "수정했어요"
+        msg = f"사용권 **{item.name}** ({item.price:,} P)을 {verb}. 사면 🎒 인벤토리에 보관돼요."
+        if await self.db.get_panel(interaction.guild_id) is None:
+            msg += "\n아직 상점 패널이 없어요. `/상점관리 게시`로 상점 채널에 올려 주세요."
+        elif len(await self.db.list_items(interaction.guild_id)) > MAX_PANEL_ITEMS:
+            msg += f"\n⚠️ 패널에는 상품이 {MAX_PANEL_ITEMS}개까지만 보여요."
+        await interaction.followup.send(msg, ephemeral=True)
+
+    @admin.command(
+        name="삭제",
+        description="상품 판매를 중단합니다. (이미 산 역할·기간, 보관 중인 사용권은 그대로)",
+    )
     @app_commands.rename(item_id="상품")
     @app_commands.describe(item_id="판매 중단할 상품")
     @app_commands.autocomplete(item_id=item_autocomplete)

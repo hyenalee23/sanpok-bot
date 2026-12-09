@@ -9,6 +9,7 @@
 | 빨강 | ⚠️ 오류·환불 |
 | 보라 | ⌛ 기간 만료 / ↩️ 재입장 복구 / ♾️ 기간 해제 |
 | 회색 | 🏷️ 상품 등록·수정 / 🗑️ 판매 중단 / 📌 패널 게시 |
+| 청록 | 🎟️ 사용권 사용 / 🎁 지급 / ↩️ 회수 / ♻️ 사용 취소 |
 """
 import discord
 
@@ -21,3 +22,4 @@ class LogColor:
     ERROR = discord.Color.red()
     ROLE = discord.Color.purple()
     SETTINGS = discord.Color.light_grey()
+    ITEM = discord.Color.teal()

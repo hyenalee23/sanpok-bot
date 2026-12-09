@@ -2,7 +2,8 @@
 
 - accounts : 회원별 포인트 계정 (잔액, 음성 누적 분)
 - ledger   : 포인트 내역(원장). 모든 증감은 여기에 한 줄씩 남는다.
-- shop_items : 상점에서 파는 역할
+- shop_items : 상점 상품 (role = 역할 지급, inventory = 인벤토리에 보관하는 사용권)
+- inventory  : 회원이 보관 중인 사용권 (1장 = 1줄)
 """
 from __future__ import annotations
 
@@ -16,6 +17,20 @@ from zoneinfo import ZoneInfo
 import aiosqlite
 
 KST = ZoneInfo("Asia/Seoul")
+
+SHOP_ITEMS_TABLE = """CREATE TABLE shop_items (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id    INTEGER NOT NULL,
+    role_id     INTEGER,                    -- 역할 상품의 역할. 사용권(inventory)은 NULL
+    name        TEXT    NOT NULL,
+    price       INTEGER NOT NULL CHECK (price > 0),
+    description TEXT,
+    duration_days INTEGER,            -- 기간제 상품(예: VIP 30일). NULL 이면 영구
+    active      INTEGER NOT NULL DEFAULT 1,
+    created_at  TEXT    NOT NULL,
+    kind        TEXT    NOT NULL DEFAULT 'role' CHECK (kind IN ('role', 'inventory')),
+    UNIQUE (guild_id, role_id)
+);"""
 
 SCHEMA = """
 PRAGMA journal_mode = WAL;
@@ -46,18 +61,38 @@ CREATE INDEX IF NOT EXISTS idx_ledger_user
 CREATE UNIQUE INDEX IF NOT EXISTS idx_ledger_source
     ON ledger (guild_id, user_id, reason, source_id) WHERE source_id IS NOT NULL;
 
+-- 상품 종류: role = 사면 역할 지급(즉시사용형), inventory = 사면 인벤토리에 보관(사용권)
 CREATE TABLE IF NOT EXISTS shop_items (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     guild_id    INTEGER NOT NULL,
-    role_id     INTEGER NOT NULL,
+    role_id     INTEGER,                    -- 역할 상품의 역할. 사용권(inventory)은 NULL
     name        TEXT    NOT NULL,
     price       INTEGER NOT NULL CHECK (price > 0),
     description TEXT,
     duration_days INTEGER,            -- 기간제 상품(예: VIP 30일). NULL 이면 영구
     active      INTEGER NOT NULL DEFAULT 1,
     created_at  TEXT    NOT NULL,
+    kind        TEXT    NOT NULL DEFAULT 'role' CHECK (kind IN ('role', 'inventory')),
     UNIQUE (guild_id, role_id)
 );
+
+-- 인벤토리: 사용권 1장 = 1줄. 개수만 저장하지 않아서 누가 언제 얻고 어디에 썼는지 남는다
+CREATE TABLE IF NOT EXISTS inventory (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id    INTEGER NOT NULL,
+    user_id     INTEGER NOT NULL,
+    item_id     INTEGER NOT NULL,            -- shop_items.id (사용권)
+    status      TEXT    NOT NULL DEFAULT 'held'
+                CHECK (status IN ('held', 'used', 'revoked')),   -- 보유 / 사용 / 회수
+    source      TEXT    NOT NULL CHECK (source IN ('purchase', 'admin')),  -- 구매 / 관리자 지급
+    actor_id    INTEGER,                     -- 지급·회수·사용취소한 관리자
+    note        TEXT,                        -- 지급·회수 사유
+    acquired_at TEXT    NOT NULL,
+    used_at     TEXT,
+    memo        TEXT                         -- 사용 메모 (예: 12월 12일 내전에서 내 챔피언(아리) 밴에서 보호)
+);
+CREATE INDEX IF NOT EXISTS idx_inventory_user
+    ON inventory (guild_id, user_id, status, item_id);
 
 -- 상점에서 산 기간제 역할 (만료되면 봇이 회수)
 CREATE TABLE IF NOT EXISTS role_grants (
@@ -137,6 +172,19 @@ class ShopItem:
     description: str | None
     duration_days: int | None
     active: bool
+    kind: str = "role"   # role(역할 지급) / inventory(인벤토리 보관 사용권)
+
+    @property
+    def is_inventory(self) -> bool:
+        return self.kind == "inventory"
+
+
+@dataclass
+class InventoryUse:
+    item_id: int
+    item_name: str
+    used_at: str
+    memo: str | None
 
 
 @dataclass
@@ -174,6 +222,27 @@ class Database:
         cols = {r["name"] for r in await cur.fetchall()}
         if "duration_days" not in cols:
             await self.conn.execute("ALTER TABLE shop_items ADD COLUMN duration_days INTEGER")
+            cols.add("duration_days")
+        if "kind" not in cols:
+            await self._rebuild_shop_items()
+
+    async def _rebuild_shop_items(self) -> None:
+        """상품 종류(kind)를 넣고 role_id 를 비울 수 있게 shop_items 를 다시 만든다.
+
+        SQLite 는 NOT NULL 을 ALTER 로 풀 수 없어서 새 테이블로 옮긴다.
+        상품 번호(id)를 그대로 옮겨서 이미 올린 상점 패널의 구매 버튼이 계속 동작한다.
+        """
+        new_table = SHOP_ITEMS_TABLE.replace("shop_items (", "shop_items_new (", 1)
+        async with self._tx():
+            await self.conn.execute(new_table)
+            await self.conn.execute(
+                """INSERT INTO shop_items_new
+                       (id, guild_id, role_id, name, price, description, duration_days, active, created_at, kind)
+                   SELECT id, guild_id, role_id, name, price, description, duration_days, active, created_at, 'role'
+                   FROM shop_items"""
+            )
+            await self.conn.execute("DROP TABLE shop_items")
+            await self.conn.execute("ALTER TABLE shop_items_new RENAME TO shop_items")
 
     async def close(self) -> None:
         if self.conn is not None:
@@ -371,8 +440,8 @@ class Database:
             existed = await cur.fetchone() is not None
             await self.conn.execute(
                 """INSERT INTO shop_items
-                       (guild_id, role_id, name, price, description, duration_days, active, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+                       (guild_id, role_id, name, price, description, duration_days, active, created_at, kind)
+                   VALUES (?, ?, ?, ?, ?, ?, 1, ?, 'role')
                    ON CONFLICT (guild_id, role_id) DO UPDATE SET
                        name = excluded.name, price = excluded.price,
                        description = excluded.description,
@@ -409,6 +478,202 @@ class Database:
         cur = await self.conn.execute(sql, (guild_id, item_id))
         row = await cur.fetchone()
         return self._item(row) if row else None
+
+    # ------------------------------------------------------------------ 사용권 · 인벤토리
+
+    async def upsert_inventory_item(
+        self, guild_id: int, name: str, price: int, description: str | None
+    ) -> tuple[ShopItem, bool]:
+        """사용권(인벤토리 보관형) 상품을 등록한다. 같은 이름이 있으면 가격·설명을 고치고 다시 판매한다.
+
+        돌려주는 값: (상품, 새로 등록했는지)
+        """
+        async with self._tx():
+            cur = await self.conn.execute(
+                """SELECT id FROM shop_items
+                   WHERE guild_id = ? AND kind = 'inventory' AND name = ?
+                   ORDER BY id LIMIT 1""",
+                (guild_id, name),
+            )
+            row = await cur.fetchone()
+            if row:
+                item_id = row["id"]
+                await self.conn.execute(
+                    "UPDATE shop_items SET price = ?, description = ?, active = 1 WHERE id = ?",
+                    (price, description, item_id),
+                )
+            else:
+                cur = await self.conn.execute(
+                    """INSERT INTO shop_items
+                           (guild_id, role_id, name, price, description, duration_days, active, created_at, kind)
+                       VALUES (?, NULL, ?, ?, ?, NULL, 1, ?, 'inventory')""",
+                    (guild_id, name, price, description, now_iso()),
+                )
+                item_id = cur.lastrowid
+            cur = await self.conn.execute("SELECT * FROM shop_items WHERE id = ?", (item_id,))
+            item = self._item(await cur.fetchone())
+        return item, row is None
+
+    async def inventory_items(self, guild_id: int, *, include_inactive: bool = True) -> list[ShopItem]:
+        """사용권 상품 목록 (관리자 자동완성용). 판매 중지한 것도 기본으로 포함."""
+        sql = "SELECT * FROM shop_items WHERE guild_id = ? AND kind = 'inventory'"
+        if not include_inactive:
+            sql += " AND active = 1"
+        cur = await self.conn.execute(sql + " ORDER BY active DESC, name", (guild_id,))
+        return [self._item(r) for r in await cur.fetchall()]
+
+    async def _held_count(self, guild_id: int, user_id: int, item_id: int) -> int:
+        cur = await self.conn.execute(
+            """SELECT COUNT(*) AS n FROM inventory
+               WHERE guild_id = ? AND user_id = ? AND item_id = ? AND status = 'held'""",
+            (guild_id, user_id, item_id),
+        )
+        return (await cur.fetchone())["n"]
+
+    async def held_count(self, guild_id: int, user_id: int, item_id: int) -> int:
+        return await self._held_count(guild_id, user_id, item_id)
+
+    async def held_items(self, guild_id: int, user_id: int) -> list[tuple[ShopItem, int]]:
+        """회원이 보관 중인 사용권과 장수. 판매 중지한 상품도 그대로 보여준다."""
+        cur = await self.conn.execute(
+            """SELECT s.*, COUNT(i.id) AS held
+               FROM inventory i JOIN shop_items s ON s.id = i.item_id
+               WHERE i.guild_id = ? AND i.user_id = ? AND i.status = 'held'
+               GROUP BY s.id ORDER BY s.name, s.id""",
+            (guild_id, user_id),
+        )
+        out = []
+        for r in await cur.fetchall():
+            d = dict(r)
+            held = d.pop("held")
+            out.append((self._item(d), held))
+        return out
+
+    async def purchase_inventory(
+        self, guild_id: int, user_id: int, item: ShopItem
+    ) -> tuple[int, int]:
+        """사용권 구매: 포인트 차감과 인벤토리 추가를 한 트랜잭션으로 처리한다.
+
+        둘 중 하나라도 실패하면 둘 다 취소된다. 돌려주는 값: (바뀐 잔액, 보유 장수)
+        잔액이 모자라면 InsufficientBalance.
+        """
+        async with self._tx():
+            balance = await self._apply(
+                guild_id, user_id, -item.price, "shop", f"{item.name} 구매", None, None
+            )
+            await self.conn.execute(
+                """INSERT INTO inventory (guild_id, user_id, item_id, status, source, acquired_at)
+                   VALUES (?, ?, ?, 'held', 'purchase', ?)""",
+                (guild_id, user_id, item.id, now_iso()),
+            )
+            held = await self._held_count(guild_id, user_id, item.id)
+        return balance, held
+
+    async def grant_items(
+        self, guild_id: int, user_id: int, item_id: int, count: int, actor_id: int, note: str | None
+    ) -> int:
+        """관리자 지급. 포인트는 건드리지 않는다. 돌려주는 값: 보유 장수"""
+        now = now_iso()
+        async with self._tx():
+            await self.conn.executemany(
+                """INSERT INTO inventory
+                       (guild_id, user_id, item_id, status, source, actor_id, note, acquired_at)
+                   VALUES (?, ?, ?, 'held', 'admin', ?, ?, ?)""",
+                [(guild_id, user_id, item_id, actor_id, note, now)] * count,
+            )
+            return await self._held_count(guild_id, user_id, item_id)
+
+    async def revoke_items(
+        self, guild_id: int, user_id: int, item_id: int, count: int, actor_id: int, note: str | None
+    ) -> tuple[int, int]:
+        """관리자 회수. 가장 최근에 받은 것부터 회수하고 포인트는 돌려주지 않는다.
+
+        돌려주는 값: (실제로 회수한 장수, 남은 장수)
+        """
+        async with self._tx():
+            cur = await self.conn.execute(
+                """SELECT id FROM inventory
+                   WHERE guild_id = ? AND user_id = ? AND item_id = ? AND status = 'held'
+                   ORDER BY id DESC LIMIT ?""",
+                (guild_id, user_id, item_id, count),
+            )
+            ids = [r["id"] for r in await cur.fetchall()]
+            for row_id in ids:
+                await self.conn.execute(
+                    """UPDATE inventory SET status = 'revoked', used_at = ?, actor_id = ?, note = ?
+                       WHERE id = ?""",
+                    (now_iso(), actor_id, note, row_id),
+                )
+            return len(ids), await self._held_count(guild_id, user_id, item_id)
+
+    async def use_item(
+        self, guild_id: int, user_id: int, item_id: int, memo: str
+    ) -> int | None:
+        """사용권 1장 사용. 가장 오래된 것부터 쓴다.
+
+        돌려주는 값: 남은 장수. 보유한 게 없으면 None.
+        """
+        async with self._tx():
+            cur = await self.conn.execute(
+                """SELECT id FROM inventory
+                   WHERE guild_id = ? AND user_id = ? AND item_id = ? AND status = 'held'
+                   ORDER BY id LIMIT 1""",
+                (guild_id, user_id, item_id),
+            )
+            row = await cur.fetchone()
+            if row is None:
+                return None
+            await self.conn.execute(
+                "UPDATE inventory SET status = 'used', used_at = ?, memo = ? WHERE id = ?",
+                (now_iso(), memo, row["id"]),
+            )
+            return await self._held_count(guild_id, user_id, item_id)
+
+    async def used_on_day(self, guild_id: int, user_id: int, item_id: int, memo_prefix: str) -> int:
+        """같은 날짜(메모 앞부분이 같은) 사용 기록 수. 같은 내전에 두 번 쓴 걸 운영진이 알아보게 한다."""
+        cur = await self.conn.execute(
+            """SELECT COUNT(*) AS n FROM inventory
+               WHERE guild_id = ? AND user_id = ? AND item_id = ? AND status = 'used'
+                 AND memo LIKE ? ESCAPE '\\'""",
+            (guild_id, user_id, item_id,
+             memo_prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"),
+        )
+        return (await cur.fetchone())["n"]
+
+    async def cancel_last_use(
+        self, guild_id: int, user_id: int, item_id: int, actor_id: int, note: str | None
+    ) -> tuple[str | None, int] | None:
+        """가장 최근 사용 1건을 취소해 다시 보유 상태로 돌린다.
+
+        돌려주는 값: (취소한 사용 메모, 보유 장수). 사용 기록이 없으면 None.
+        """
+        async with self._tx():
+            cur = await self.conn.execute(
+                """SELECT id, memo FROM inventory
+                   WHERE guild_id = ? AND user_id = ? AND item_id = ? AND status = 'used'
+                   ORDER BY used_at DESC, id DESC LIMIT 1""",
+                (guild_id, user_id, item_id),
+            )
+            row = await cur.fetchone()
+            if row is None:
+                return None
+            await self.conn.execute(
+                """UPDATE inventory SET status = 'held', used_at = NULL, memo = NULL,
+                       actor_id = ?, note = ?
+                   WHERE id = ?""",
+                (actor_id, note, row["id"]),
+            )
+            return row["memo"], await self._held_count(guild_id, user_id, item_id)
+
+    async def recent_uses(self, guild_id: int, user_id: int, limit: int = 5) -> list[InventoryUse]:
+        cur = await self.conn.execute(
+            """SELECT i.item_id, s.name AS item_name, i.used_at, i.memo
+               FROM inventory i JOIN shop_items s ON s.id = i.item_id
+               WHERE i.guild_id = ? AND i.user_id = ? AND i.status = 'used'
+               ORDER BY i.used_at DESC, i.id DESC LIMIT ?""",
+            (guild_id, user_id, limit),
+        )
+        return [InventoryUse(**dict(r)) for r in await cur.fetchall()]
 
     # ------------------------------------------------------------------ 상점 패널
 

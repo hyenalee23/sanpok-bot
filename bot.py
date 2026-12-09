@@ -12,7 +12,7 @@ from db import Database
 
 log = logging.getLogger("sanpok")
 
-EXTENSIONS = ("cogs.points", "cogs.voice", "cogs.shop", "cogs.ranking")
+EXTENSIONS = ("cogs.points", "cogs.voice", "cogs.inventory", "cogs.shop", "cogs.ranking")
 
 
 class SanpokBot(commands.Bot):
