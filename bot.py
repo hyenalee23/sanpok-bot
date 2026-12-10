@@ -14,7 +14,7 @@ from staff import NotStaff
 
 log = logging.getLogger("sanpok")
 
-EXTENSIONS = ("cogs.points", "cogs.voice", "cogs.inventory", "cogs.shop", "cogs.ranking")
+EXTENSIONS = ("cogs.points", "cogs.voice", "cogs.inventory", "cogs.shop", "cogs.ranking", "cogs.register")
 
 
 class SanpokBot(commands.Bot):

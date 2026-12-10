@@ -123,7 +123,27 @@ CREATE TABLE IF NOT EXISTS ranking_panels (
 # - 한 항목 = SQL 문장 묶음(tuple). 순서대로 1번, 2번 … 이고, 이미 적용한 번호는 DB에 기록돼서 다시 실행되지 않는다
 # - 이미 들어간 항목은 절대 고치거나 지우지 않는다 (운영 중인 DB와 어긋남). 바꿀 게 있으면 새 항목을 추가
 # - 적용 전에 DB 파일을 '<DB 파일>.before-v<번호>.bak' 으로 자동 백업한다
-MIGRATIONS: tuple[tuple[str, ...], ...] = ()
+MIGRATIONS: tuple[tuple[str, ...], ...] = (
+    # 1. 회원정보 (회원등록 이전). 회원 1명 = 1줄
+    (
+        """CREATE TABLE members (
+            guild_id      INTEGER NOT NULL,
+            user_id       INTEGER NOT NULL,
+            kind          TEXT    NOT NULL CHECK (kind IN ('member', 'friend', 'alt')),  -- 회원 / 지인 / 부계정
+            riot_name     TEXT,             -- Riot ID 닉네임 부분 (회원만). 예: Hide on bush
+            riot_tag      TEXT,             -- Riot ID 태그 부분 (회원만). 예: KR1
+            tier          TEXT,             -- I B S G P E D / M1 M2 … / GM / C (회원만)
+            main_line     TEXT,             -- TOP JG MID AD SUP ALL (회원만)
+            sub_line      TEXT,             -- 부라인. 없으면 NULL
+            linked_name   TEXT,             -- 지인: 소개해준 회원 이름 / 부계정: 본계정 이름
+            nickname      TEXT    NOT NULL, -- 등록할 때 만든 서버 닉네임
+            source        TEXT    NOT NULL CHECK (source IN ('panel', 'migration')),  -- 등록 패널 / 기존 닉네임 옮김
+            registered_at TEXT    NOT NULL,
+            updated_at    TEXT    NOT NULL,
+            PRIMARY KEY (guild_id, user_id)
+        )""",
+    ),
+)
 
 
 class DatabaseTooNew(Exception):
@@ -195,6 +215,27 @@ class InventoryUse:
     item_name: str
     used_at: str
     memo: str | None
+
+
+@dataclass
+class Member:
+    guild_id: int
+    user_id: int
+    kind: str              # member / friend / alt
+    riot_name: str | None
+    riot_tag: str | None
+    tier: str | None
+    main_line: str | None
+    sub_line: str | None
+    linked_name: str | None
+    nickname: str
+    source: str            # panel / migration
+    registered_at: str
+    updated_at: str
+
+    @property
+    def riot_id(self) -> str | None:
+        return f"{self.riot_name}#{self.riot_tag}" if self.riot_name and self.riot_tag else None
 
 
 @dataclass
@@ -859,3 +900,66 @@ class Database:
                 "UPDATE role_grants SET notified = 1 WHERE guild_id = ? AND user_id = ? AND role_id = ?",
                 (guild_id, user_id, role_id),
             )
+
+    # ------------------------------------------------------------------ 회원정보 (회원등록)
+
+    _MEMBER_COLS = (
+        "guild_id, user_id, kind, riot_name, riot_tag, tier, main_line, sub_line, "
+        "linked_name, nickname, source, registered_at, updated_at"
+    )
+
+    async def save_member(self, guild_id: int, user_id: int, reg, source: str) -> None:
+        """등록 정보를 저장한다. 이미 있으면 새 정보로 바꾸고, 처음 등록한 시각은 그대로 둔다.
+
+        reg = registration.Registration (오류 없는 것)
+        """
+        now = now_iso()
+        async with self._tx():
+            await self.conn.execute(
+                f"""INSERT INTO members ({self._MEMBER_COLS})
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (guild_id, user_id) DO UPDATE SET
+                        kind = excluded.kind, riot_name = excluded.riot_name, riot_tag = excluded.riot_tag,
+                        tier = excluded.tier, main_line = excluded.main_line, sub_line = excluded.sub_line,
+                        linked_name = excluded.linked_name, nickname = excluded.nickname,
+                        source = excluded.source, updated_at = excluded.updated_at""",
+                (guild_id, user_id, reg.kind, reg.riot_name, reg.riot_tag, reg.tier, reg.main_line,
+                 reg.sub_line, reg.linked_name, reg.nickname, source, now, now),
+            )
+
+    async def import_members(self, guild_id: int, items: list[tuple[int, object]]) -> int:
+        """기존 닉네임에서 읽은 회원을 한 번에 저장한다. 이미 DB에 있는 사람은 건너뛴다.
+
+        items = [(user_id, Registration), ...]. 새로 저장한 수를 돌려준다.
+        """
+        now = now_iso()
+        added = 0
+        async with self._tx():
+            for user_id, reg in items:
+                cur = await self.conn.execute(
+                    f"""INSERT OR IGNORE INTO members ({self._MEMBER_COLS})
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'migration', ?, ?)""",
+                    (guild_id, user_id, reg.kind, reg.riot_name, reg.riot_tag, reg.tier, reg.main_line,
+                     reg.sub_line, reg.linked_name, reg.nickname, now, now),
+                )
+                added += cur.rowcount
+        return added
+
+    async def get_member(self, guild_id: int, user_id: int) -> Member | None:
+        cur = await self.conn.execute(
+            f"SELECT {self._MEMBER_COLS} FROM members WHERE guild_id = ? AND user_id = ?",
+            (guild_id, user_id),
+        )
+        row = await cur.fetchone()
+        return Member(**dict(row)) if row else None
+
+    async def member_ids(self, guild_id: int) -> set[int]:
+        cur = await self.conn.execute("SELECT user_id FROM members WHERE guild_id = ?", (guild_id,))
+        return {r["user_id"] for r in await cur.fetchall()}
+
+    async def count_members(self, guild_id: int) -> dict[str, int]:
+        """종류별 등록 인원. 예: {'member': 120, 'friend': 8, 'alt': 3}"""
+        cur = await self.conn.execute(
+            "SELECT kind, COUNT(*) AS n FROM members WHERE guild_id = ? GROUP BY kind", (guild_id,)
+        )
+        return {r["kind"]: r["n"] for r in await cur.fetchall()}

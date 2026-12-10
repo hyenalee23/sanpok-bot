@@ -59,6 +59,12 @@ class Settings:
     # 내전
     staff_role_ids: frozenset[int]  # 운영진으로 보는 역할 (운영진·리더·매니저). 내전 개최·웹 편집·경고 관리
     test_tools: bool                # 테스트 서버 전용 도구(가짜 참가자 채우기 등)를 켤지. 롤이방에서는 0
+    # 회원등록 (ghost-bot 에서 이전. ghost-bot .env 와 같은 값)
+    member_role_id: int             # 회원등록 때 주는 역할
+    friend_role_id: int             # 지인등록 때 주는 역할
+    alt_role_id: int                # 부계정 등록 때 주는 역할
+    register_remove_role_ids: frozenset[int]  # 등록할 때 빼는 역할 (예: 미등록)
+    register_log_channel_id: int    # 등록 기록 채널. 비우면 운영진 로그 채널(LOG_CHANNEL_ID)
     # 음성채팅 적립
     voice_interval_min: int
     voice_points: int
@@ -78,6 +84,11 @@ settings = Settings(
     ranking_exclude_role_ids=_int_list("RANKING_EXCLUDE_ROLE_IDS"),
     staff_role_ids=_int_list("STAFF_ROLE_IDS"),
     test_tools=_int("TEST_TOOLS", 0) != 0,
+    member_role_id=_int("MEMBER_ROLE_ID", 0),
+    friend_role_id=_int("FRIEND_ROLE_ID", 0),
+    alt_role_id=_int("ALT_ROLE_ID", 0),
+    register_remove_role_ids=_int_list("REGISTER_REMOVE_ROLE_IDS"),
+    register_log_channel_id=_int("REGISTER_LOG_CHANNEL_ID", 0),
     voice_interval_min=_int("VOICE_INTERVAL_MIN", 10),
     voice_points=_int("VOICE_POINTS", 1),
     voice_daily_cap=_int("VOICE_DAILY_CAP", 0),
