@@ -263,7 +263,12 @@ class ScrimCog(commands.Cog):
         if channel is None:
             return
         roster = await self.store.roster(scrim_id)
-        mentions = " ".join(f"<@{uid}>" for uid in roster.participants if uid > 0)
+        # 진짜 회원은 멘션, 테스트용 가짜 참가자(음수)는 이름만 (멘션할 계정이 없음)
+        fakes = await self.db.get_members(scrim.guild_id, [u for u in roster.participants if u < 0])
+        mentions = " ".join(
+            f"<@{uid}>" if uid > 0 else f"`{fakes[uid].riot_name if uid in fakes else uid}`"
+            for uid in roster.participants
+        )
         deadline = gather_deadline(scrim)
         if scrim.is_mobashi:
             text = f"모든 참가자가 모였습니다. **{deadline:%H:%M}**까지 모여 주세요."
