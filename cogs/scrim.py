@@ -25,6 +25,7 @@ from log_colors import LogColor
 from scrims import (RESERVE_LIMIT, STATUS_LABELS, JoinResult, LeaveResult, Scrim, ScrimError, ScrimStore,
                     gather_deadline, parse_start_time)
 from staff import is_staff, staff_only
+from warning_notice import build_warning_embed
 
 log = logging.getLogger("sanpok.scrim")
 
@@ -326,12 +327,38 @@ class ScrimCog(commands.Cog):
             guild = self.bot.get_guild(scrim.guild_id)
             if guild:
                 count = await self.db.warning_count(scrim.guild_id, user_id)
+                await self.post_late_warning(guild, scrim, user_id, count)
                 await self.bot.send_log(
                     guild, "⏰ 늦은 취소 · 경고 +1",
                     f"<@{user_id}> · [{scrim.title}]({self.panel_url(scrim)}) 시작 1시간 안에 취소 (예비 없음)\n"
                     f"지금 경고 **{count}회**",
                     LogColor.ERROR,
                 )
+
+    async def post_late_warning(self, guild: discord.Guild, scrim: Scrim, user_id: int, total: int) -> None:
+        """늦은 취소 경고를 경고 공개 채널에 공지 (WARNING_CHANNEL_ID 가 있을 때)."""
+        channel = guild.get_channel(settings.warning_channel_id) if settings.warning_channel_id else None
+        if channel is None:
+            return
+        member = guild.get_member(user_id)
+        if member is not None:
+            name, mention, avatar = member.display_name, member.mention, member.display_avatar.url
+        else:   # 서버를 나갔거나 테스트용 가짜 참가자
+            info = await self.db.get_member(guild.id, user_id)
+            name = info.riot_name if info else str(user_id)
+            mention, avatar = (f"<@{user_id}>" if user_id > 0 else name), None
+        when = fmt_dt(scrim.start_dt) if scrim.start_dt else ""
+        previous = (await self.db.recent_warnings(guild.id, user_id, limit=4))[1:]   # 맨 앞은 이번 경고
+        embed = build_warning_embed(
+            target_name=name, target_mention=mention, target_avatar=avatar,
+            actor_mention=f"{guild.me.mention} (자동)",
+            reason=f"내전 늦은 취소\n{scrim.title} ({when} 시작) · 시작 1시간 안에 취소, 대신 들어올 예비 없음",
+            delta=1, total=total, previous=previous,
+        )
+        try:
+            await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException as e:
+            log.warning("경고 공개 채널 공지 실패: %s", e)
 
     # ---------------------------------------------------------------- 참가 / 취소
 

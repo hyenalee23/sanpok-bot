@@ -1034,6 +1034,15 @@ class Database:
 
     # ------------------------------------------------------------------ 경고
 
+    async def recent_warnings(self, guild_id: int, user_id: int, limit: int = 4) -> list[dict]:
+        """최근 경고 내역 (새 것부터). 각 줄: delta, reason, memo, scrim_id, actor_id, created_at"""
+        cur = await self.conn.execute(
+            """SELECT delta, reason, memo, scrim_id, actor_id, created_at FROM warnings
+               WHERE guild_id = ? AND user_id = ? ORDER BY id DESC LIMIT ?""",
+            (guild_id, user_id, limit),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
     async def warning_count(self, guild_id: int, user_id: int) -> int:
         cur = await self.conn.execute(
             "SELECT COALESCE(SUM(delta), 0) FROM warnings WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
