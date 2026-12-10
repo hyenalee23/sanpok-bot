@@ -119,6 +119,16 @@ CREATE TABLE IF NOT EXISTS ranking_panels (
 );
 """
 
+# 번호가 붙은 DB 변경 목록. 내전 기능부터 새 표·칸은 여기 맨 뒤에 하나씩 추가한다.
+# - 한 항목 = SQL 문장 묶음(tuple). 순서대로 1번, 2번 … 이고, 이미 적용한 번호는 DB에 기록돼서 다시 실행되지 않는다
+# - 이미 들어간 항목은 절대 고치거나 지우지 않는다 (운영 중인 DB와 어긋남). 바꿀 게 있으면 새 항목을 추가
+# - 적용 전에 DB 파일을 '<DB 파일>.before-v<번호>.bak' 으로 자동 백업한다
+MIGRATIONS: tuple[tuple[str, ...], ...] = ()
+
+
+class DatabaseTooNew(Exception):
+    """DB가 이 프로그램보다 새 버전일 때 (예: 새 버전을 돌렸다가 예전 코드로 되돌린 경우)."""
+
 
 def now_kst() -> datetime:
     return datetime.now(KST).replace(microsecond=0)
@@ -208,6 +218,39 @@ class Database:
         self.conn.row_factory = aiosqlite.Row
         await self.conn.executescript(SCHEMA)
         await self._migrate()
+        await self.apply_migrations()
+
+    async def schema_version(self) -> int:
+        cur = await self.conn.execute("PRAGMA user_version")
+        return (await cur.fetchone())[0]
+
+    async def apply_migrations(self, migrations: tuple[tuple[str, ...], ...] | None = None) -> int:
+        """아직 적용하지 않은 번호의 DB 변경을 차례로 적용한다. 적용한 개수를 돌려준다.
+
+        각 번호는 한 트랜잭션으로 실행돼서, 중간에 실패하면 그 번호는 통째로 취소된다.
+        """
+        migrations = MIGRATIONS if migrations is None else migrations
+        current = await self.schema_version()
+        if current > len(migrations):
+            raise DatabaseTooNew(
+                f"DB 버전({current})이 이 프로그램이 아는 버전({len(migrations)})보다 높아요. "
+                "최신 코드로 실행하거나, 백업 파일로 되돌려 주세요."
+            )
+        pending = range(current, len(migrations))
+        if pending and self.path != ":memory:":
+            await self._backup(f"{self.path}.before-v{current + 1}.bak")
+        for index in pending:
+            async with self._tx():
+                for statement in migrations[index]:
+                    await self.conn.execute(statement)
+                # PRAGMA 는 ? 자리표시를 못 써서 숫자를 직접 넣는다 (정수만 들어감)
+                await self.conn.execute(f"PRAGMA user_version = {int(index + 1)}")
+        return len(pending)
+
+    async def _backup(self, target_path: str) -> None:
+        """지금 DB를 파일 하나로 복사한다 (봇이 켜져 있어도 안전한 SQLite 백업 기능 사용)."""
+        async with aiosqlite.connect(target_path) as target:
+            await self.conn.backup(target)
 
     async def _migrate(self) -> None:
         cur = await self.conn.execute("PRAGMA table_info(accounts)")

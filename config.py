@@ -56,6 +56,9 @@ class Settings:
     log_channel_id: int
     log_voice: bool        # 음챗 자동 적립도 로그 채널에 남길지
     ranking_exclude_role_ids: frozenset[int]  # 이 역할이 있는 회원은 랭킹에서 뺌 (지인·부계정 등)
+    # 내전
+    staff_role_ids: frozenset[int]  # 운영진으로 보는 역할 (운영진·리더·매니저). 내전 개최·웹 편집·경고 관리
+    test_tools: bool                # 테스트 서버 전용 도구(가짜 참가자 채우기 등)를 켤지. 롤이방에서는 0
     # 음성채팅 적립
     voice_interval_min: int
     voice_points: int
@@ -73,6 +76,8 @@ settings = Settings(
     log_channel_id=_int("LOG_CHANNEL_ID", 0),
     log_voice=_int("LOG_VOICE", 1) != 0,
     ranking_exclude_role_ids=_int_list("RANKING_EXCLUDE_ROLE_IDS"),
+    staff_role_ids=_int_list("STAFF_ROLE_IDS"),
+    test_tools=_int("TEST_TOOLS", 0) != 0,
     voice_interval_min=_int("VOICE_INTERVAL_MIN", 10),
     voice_points=_int("VOICE_POINTS", 1),
     voice_daily_cap=_int("VOICE_DAILY_CAP", 0),
@@ -84,3 +89,6 @@ settings = Settings(
     },
     booster_multiplier=_float("BOOSTER_MULTIPLIER", 1.5),
 )
+
+if not settings.staff_role_ids:
+    config_warnings.append("STAFF_ROLE_IDS 가 비어 있어서 아무도 운영진 명령어(내전 등)를 쓸 수 없어요.")

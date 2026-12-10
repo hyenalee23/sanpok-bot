@@ -5,10 +5,12 @@
 import logging
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 
 from config import config_warnings, settings
 from db import Database
+from staff import NotStaff
 
 log = logging.getLogger("sanpok")
 
@@ -26,6 +28,7 @@ class SanpokBot(commands.Bot):
         for warning in config_warnings:
             log.warning(".env 설정 확인: %s", warning)
         await self.db.connect()
+        self.tree.on_error = self.on_app_command_error
         for ext in EXTENSIONS:
             await self.load_extension(ext)
 
@@ -38,6 +41,19 @@ class SanpokBot(commands.Bot):
             # 전역 등록은 반영까지 시간이 걸릴 수 있음
             synced = await self.tree.sync()
         log.info("슬래시 명령어 %d개 등록", len(synced))
+
+    async def on_app_command_error(
+        self, interaction: discord.Interaction, error: app_commands.AppCommandError
+    ) -> None:
+        """슬래시 명령어 오류. 운영진 전용 명령어를 다른 사람이 쓰면 안내만 하고, 나머지는 로그에 남긴다."""
+        if isinstance(error, NotStaff):
+            if interaction.response.is_done():
+                await interaction.followup.send(str(error), ephemeral=True)
+            else:
+                await interaction.response.send_message(str(error), ephemeral=True)
+            return
+        command = interaction.command.qualified_name if interaction.command else "?"
+        log.error("/%s 처리 중 오류", command, exc_info=error)
 
     def bonus_for(self, member: discord.Member) -> tuple[float, str | None]:
         """회원의 활동 포인트 보너스 (배율, 보너스 이름). 여러 개면 가장 높은 것 하나만.
