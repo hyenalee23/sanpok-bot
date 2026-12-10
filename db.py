@@ -143,6 +143,46 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
             PRIMARY KEY (guild_id, user_id)
         )""",
     ),
+    # 2. 내전 + 참가 명단 (디스코드 내전 모집)
+    (
+        """CREATE TABLE scrims (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            guild_id     INTEGER NOT NULL,
+            title        TEXT    NOT NULL,
+            capacity     INTEGER NOT NULL CHECK (capacity IN (10, 20)),       -- 정원
+            start_mode   TEXT    NOT NULL CHECK (start_mode IN ('mobashi', 'scheduled')),  -- 모바시 / 시각 지정
+            start_at     TEXT,             -- 시각 지정 내전의 시작 시각 (모바시는 NULL)
+            status       TEXT    NOT NULL DEFAULT 'recruiting'
+                         CHECK (status IN ('recruiting', 'locked', 'finished', 'cancelled')),
+                         -- 모집 중 / 팀 지명 시작(참가·취소 잠금) / 종료 / 운영진 취소
+            channel_id   INTEGER,          -- 모집 패널 위치
+            message_id   INTEGER,
+            created_by   INTEGER NOT NULL,
+            created_at   TEXT    NOT NULL,
+            full_at      TEXT,             -- 처음 정원이 찬 시각 (모바시 집합 시각 계산, 멘션은 한 번만)
+            locked_at    TEXT,
+            closed_at    TEXT,             -- 종료·취소 시각
+            closed_by    INTEGER
+        )""",
+        "CREATE INDEX idx_scrims_status ON scrims (guild_id, status)",
+        """CREATE TABLE scrim_entries (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            scrim_id     INTEGER NOT NULL REFERENCES scrims (id),
+            user_id      INTEGER NOT NULL,   -- 음수 = 테스트용 가짜 참가자
+            status       TEXT    NOT NULL
+                         CHECK (status IN ('participant', 'reserve', 'cancelled', 'removed')),
+                         -- 참가자 / 예비 / 본인 취소 / 운영진 교체로 제외
+            joined_at    TEXT    NOT NULL,
+            left_at      TEXT,
+            late_cancel  INTEGER NOT NULL DEFAULT 0,   -- 늦은 취소(경고 대상)였는지
+            promoted_at  TEXT,                         -- 예비에서 참가자로 올라간 시각
+            actor_id     INTEGER                       -- 운영진이 처리했으면 그 사람
+        )""",
+        "CREATE INDEX idx_entries_scrim ON scrim_entries (scrim_id, status, id)",
+        # 한 내전에 같은 사람이 참가자·예비로 두 번 들어갈 수 없음 (취소 후 다시 참가는 가능)
+        """CREATE UNIQUE INDEX idx_entries_active ON scrim_entries (scrim_id, user_id)
+           WHERE status IN ('participant', 'reserve')""",
+    ),
 )
 
 
@@ -952,6 +992,17 @@ class Database:
         )
         row = await cur.fetchone()
         return Member(**dict(row)) if row else None
+
+    async def get_members(self, guild_id: int, user_ids: list[int]) -> dict[int, Member]:
+        """여러 명의 회원정보를 한 번에. 등록 안 된 사람은 빠진다."""
+        if not user_ids:
+            return {}
+        marks = ",".join("?" * len(user_ids))
+        cur = await self.conn.execute(
+            f"SELECT {self._MEMBER_COLS} FROM members WHERE guild_id = ? AND user_id IN ({marks})",
+            (guild_id, *user_ids),
+        )
+        return {r["user_id"]: Member(**dict(r)) for r in await cur.fetchall()}
 
     async def member_ids(self, guild_id: int) -> set[int]:
         cur = await self.conn.execute("SELECT user_id FROM members WHERE guild_id = ?", (guild_id,))

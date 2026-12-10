@@ -14,7 +14,7 @@ from staff import NotStaff
 
 log = logging.getLogger("sanpok")
 
-EXTENSIONS = ("cogs.points", "cogs.voice", "cogs.inventory", "cogs.shop", "cogs.ranking", "cogs.register")
+EXTENSIONS = ("cogs.points", "cogs.voice", "cogs.inventory", "cogs.shop", "cogs.ranking", "cogs.register", "cogs.scrim")
 
 
 class SanpokBot(commands.Bot):
@@ -31,6 +31,9 @@ class SanpokBot(commands.Bot):
         self.tree.on_error = self.on_app_command_error
         for ext in EXTENSIONS:
             await self.load_extension(ext)
+        if settings.test_tools:
+            log.warning("TEST_TOOLS=1: 테스트 서버 전용 도구가 켜져 있어요. 롤이방에서는 꺼 주세요.")
+            await self.load_extension("cogs.testtools")
 
         if settings.guild_id:
             # 특정 서버에만 등록하면 슬래시 명령어가 바로 뜸
