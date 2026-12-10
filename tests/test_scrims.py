@@ -191,3 +191,18 @@ def test_gather_deadline(tmp_path):
         finally:
             await db.close()
     run(go())
+
+
+def test_forum_thread_title(tmp_path):
+    from cogs.scrim import thread_title
+
+    async def go():
+        db, store = await store_at(tmp_path)
+        try:
+            s = await store.create(1, "정기 내전", 20, datetime(2026, 12, 12, 21, 30, tzinfo=KST), created_by=99)
+            assert thread_title(s) == "정기 내전 · 12/12(토) 21:30 · 20명"
+            m = await store.create(1, "번개", 10, None, created_by=99)
+            assert thread_title(await store.cancel(m.id, 99)) == "[취소] 번개 · 모바시 · 10명"
+        finally:
+            await db.close()
+    run(go())

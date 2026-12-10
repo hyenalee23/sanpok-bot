@@ -59,6 +59,7 @@ class Settings:
     # 내전
     staff_role_ids: frozenset[int]  # 운영진으로 보는 역할 (운영진·리더·매니저). 내전 개최·웹 편집·경고 관리
     test_tools: bool                # 테스트 서버 전용 도구(가짜 참가자 채우기 등)를 켤지. 롤이방에서는 0
+    scrim_forum_channel_id: int     # 내전 모집 포럼 채널. 내전마다 이 포럼에 글이 하나씩 생김
     # 회원등록 (ghost-bot 에서 이전. ghost-bot .env 와 같은 값)
     member_role_id: int             # 회원등록 때 주는 역할
     friend_role_id: int             # 지인등록 때 주는 역할
@@ -84,6 +85,7 @@ settings = Settings(
     ranking_exclude_role_ids=_int_list("RANKING_EXCLUDE_ROLE_IDS"),
     staff_role_ids=_int_list("STAFF_ROLE_IDS"),
     test_tools=_int("TEST_TOOLS", 0) != 0,
+    scrim_forum_channel_id=_int("SCRIM_FORUM_CHANNEL_ID", 0),
     member_role_id=_int("MEMBER_ROLE_ID", 0),
     friend_role_id=_int("FRIEND_ROLE_ID", 0),
     alt_role_id=_int("ALT_ROLE_ID", 0),

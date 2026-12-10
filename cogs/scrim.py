@@ -1,6 +1,7 @@
 """내전 모집 (디스코드).
 
-- 운영진이 /내전 열기 → 이 채널에 모집 패널(참가자·예비 목록 + 참가 / 참가 취소 버튼)이 올라감
+- 운영진이 /내전 열기 → 모집 포럼에 내전마다 글이 하나씩 생기고, 첫 메시지가 모집 패널(참가자·예비 목록 + 버튼)
+  포럼: SCRIM_FORUM_CHANNEL_ID → 없으면 명령어를 쓴 포럼(포럼 글 안에서 써도 됨) → 텍스트 채널이면 그 채널에 바로
 - 회원등록을 한 회원만 참가. 지인·부계정 역할은 참가 불가
 - 정원이 차면 참가자 전원 멘션 + 언제까지 모일지 안내 (처음 찼을 때 한 번)
 - 참가자가 취소하면 예비 1번이 참가자로 올라가고 DM을 받음 (DM을 막아 둔 사람은 제외)
@@ -37,6 +38,15 @@ STATUS_COLORS = {
 
 def fmt_dt(dt: datetime) -> str:
     return f"{dt.month}/{dt.day}({WEEKDAYS[dt.weekday()]}) {dt:%H:%M}"
+
+
+THREAD_PREFIX = {"locked": "[마감] ", "cancelled": "[취소] ", "finished": "[종료] "}
+
+
+def thread_title(scrim: Scrim) -> str:
+    """포럼 글 제목. 예: '정기 내전 · 12/12(목) 21:30 · 10명', 마감·취소되면 앞에 [마감]·[취소]"""
+    when = fmt_dt(scrim.start_dt) if scrim.start_dt else "모바시"
+    return f"{THREAD_PREFIX.get(scrim.status, '')}{scrim.title} · {when} · {scrim.capacity}명"[:100]
 
 
 def get_cog(interaction: discord.Interaction) -> "ScrimCog":
@@ -182,7 +192,7 @@ class ScrimCog(commands.Cog):
             scrim = await self.store.get(scrim_id)
             if scrim is None or not scrim.message_id:
                 return
-            channel = self.bot.get_channel(scrim.channel_id)
+            channel = await self.panel_channel(scrim)
             if channel is None:
                 return
             try:
@@ -190,6 +200,30 @@ class ScrimCog(commands.Cog):
                     embed=await self.build_embed(scrim), view=panel_view(scrim))
             except discord.HTTPException as e:
                 log.warning("내전 #%s 패널 갱신 실패: %s", scrim_id, e)
+
+    async def panel_channel(self, scrim: Scrim):
+        """패널이 있는 채널(포럼 글 또는 텍스트 채널). 오래돼서 보관된 포럼 글은 다시 꺼낸다."""
+        channel = self.bot.get_channel(scrim.channel_id)
+        if channel is None:
+            try:
+                channel = await self.bot.fetch_channel(scrim.channel_id)
+            except discord.HTTPException:
+                return None
+        if isinstance(channel, discord.Thread) and channel.archived and scrim.is_open:
+            try:
+                await channel.edit(archived=False)
+            except discord.HTTPException:
+                pass
+        return channel
+
+    async def rename_thread(self, scrim: Scrim) -> None:
+        """마감·취소되면 포럼 글 제목 앞에 [마감]·[취소]를 붙인다. 텍스트 채널 패널이면 아무것도 안 함."""
+        channel = await self.panel_channel(scrim)
+        if isinstance(channel, discord.Thread):
+            try:
+                await channel.edit(name=thread_title(scrim))
+            except discord.HTTPException as e:
+                log.warning("내전 #%s 포럼 글 제목 변경 실패: %s", scrim.id, e)
 
     def panel_url(self, scrim: Scrim) -> str:
         return f"https://discord.com/channels/{scrim.guild_id}/{scrim.channel_id}/{scrim.message_id}"
@@ -199,7 +233,7 @@ class ScrimCog(commands.Cog):
     async def announce_full(self, scrim_id: int) -> None:
         """정원이 처음 찼을 때 모집 채널에 참가자 전원 멘션."""
         scrim = await self.store.get(scrim_id)
-        channel = self.bot.get_channel(scrim.channel_id) if scrim else None
+        channel = await self.panel_channel(scrim) if scrim else None
         if channel is None:
             return
         roster = await self.store.roster(scrim_id)
@@ -311,6 +345,7 @@ class ScrimCog(commands.Cog):
             return await interaction.response.edit_message(content=str(e), view=None)
         await interaction.response.edit_message(content=done, view=None)
         await self.refresh_panel(scrim_id)
+        await self.rename_thread(scrim)
         await self.bot.send_log(interaction.guild, title,
                                 f"{interaction.user.mention} · [{scrim.title}]({self.panel_url(scrim)}) (#{scrim.id})",
                                 LogColor.SETTINGS)
@@ -319,31 +354,68 @@ class ScrimCog(commands.Cog):
 
     group = app_commands.Group(name="내전", description="내전 모집", guild_only=True)
 
-    @group.command(name="열기", description="이 채널에 내전 모집 패널을 올립니다. (운영진)")
-    @app_commands.rename(capacity="정원", title="이름", start="시작시각")
+    def pick_target(self, interaction: discord.Interaction, forum: discord.ForumChannel | None):
+        """패널을 올릴 곳: 고른 포럼 → .env 의 포럼 → 지금 있는 포럼(글 안 포함) → 지금 텍스트 채널."""
+        if forum is not None:
+            return forum
+        if settings.scrim_forum_channel_id:
+            configured = interaction.guild.get_channel(settings.scrim_forum_channel_id)
+            if isinstance(configured, discord.ForumChannel):
+                return configured
+        channel = interaction.channel
+        if isinstance(channel, discord.Thread) and isinstance(channel.parent, discord.ForumChannel):
+            return channel.parent
+        if isinstance(channel, (discord.ForumChannel, discord.TextChannel)):
+            return channel
+        return None
+
+    @group.command(name="열기", description="내전 모집을 시작합니다. 모집 포럼에 내전 글이 생겨요. (운영진)")
+    @app_commands.rename(capacity="정원", title="이름", start="시작시각", forum="포럼")
     @app_commands.describe(capacity="10명 또는 20명", title="예: 정기 내전",
-                           start="예: 21:30 또는 12/12 21:30. 비우면 모바시(모이면 바로 시작)")
+                           start="예: 21:30 또는 12/12 21:30. 비우면 모바시(모이면 바로 시작)",
+                           forum="글을 올릴 포럼 (비우면 설정된 모집 포럼이나 지금 있는 포럼)")
     @app_commands.choices(capacity=[app_commands.Choice(name="10명", value=10),
                                     app_commands.Choice(name="20명", value=20)])
     @staff_only()
     async def open_scrim(self, interaction: discord.Interaction, capacity: int, title: str = "내전",
-                         start: str | None = None):
-        channel = interaction.channel
-        if not isinstance(channel, discord.TextChannel):
-            return await interaction.response.send_message("텍스트 채널에서 써 주세요.", ephemeral=True)
-        perms = channel.permissions_for(interaction.guild.me)
-        if not (perms.view_channel and perms.send_messages and perms.embed_links):
+                         start: str | None = None, forum: discord.ForumChannel | None = None):
+        target = self.pick_target(interaction, forum)
+        if target is None:
             return await interaction.response.send_message(
-                "봇이 이 채널에 메시지를 보낼 수 없어요. (채널 보기·메시지 보내기·링크 임베드 권한 필요)", ephemeral=True)
+                "모집 포럼 안이나 텍스트 채널에서 써 주세요. 다른 곳에서는 `포럼` 칸에서 포럼을 골라 주세요.",
+                ephemeral=True)
+        perms = target.permissions_for(interaction.guild.me)
+        need = {"채널 보기": perms.view_channel, "메시지 보내기": perms.send_messages,
+                "링크 임베드": perms.embed_links}
+        if isinstance(target, discord.ForumChannel):
+            need["스레드에서 메시지 보내기"] = perms.send_messages_in_threads
+        missing = [name for name, ok in need.items() if not ok]
+        if missing:
+            return await interaction.response.send_message(
+                f"봇이 {target.mention}에 글을 올릴 수 없어요. ({', '.join(missing)} 권한 필요)", ephemeral=True)
         try:
             start_at = parse_start_time(start) if start else None
         except ScrimError as e:
             return await interaction.response.send_message(str(e), ephemeral=True)
+        await interaction.response.defer(ephemeral=True, thinking=True)
         title = title.strip()[:50] or "내전"
         scrim = await self.store.create(interaction.guild_id, title, capacity, start_at, interaction.user.id)
-        message = await channel.send(embed=await self.build_embed(scrim), view=panel_view(scrim))
+        embed, view = await self.build_embed(scrim), panel_view(scrim)
+        try:
+            if isinstance(target, discord.ForumChannel):
+                created = await target.create_thread(
+                    name=thread_title(scrim), embed=embed, view=view,
+                    auto_archive_duration=10080,   # 7일 동안 조용해도 보관되지 않게
+                )
+                channel, message = created.thread, created.message
+            else:
+                channel = target
+                message = await target.send(embed=embed, view=view)
+        except discord.HTTPException as e:
+            await self.store.cancel(scrim.id, interaction.user.id)
+            return await interaction.followup.send(f"글을 올리지 못했어요: {e.text or e}", ephemeral=True)
         await self.store.set_message(scrim.id, channel.id, message.id)
-        await interaction.response.send_message(f"✅ 내전 #{scrim.id} 모집을 시작했어요.", ephemeral=True)
+        await interaction.followup.send(f"✅ 내전 #{scrim.id} 모집을 시작했어요. {message.jump_url}", ephemeral=True)
         await self.bot.send_log(interaction.guild, "⚔️ 내전 열기",
                                 f"{interaction.user.mention} · {title} ({capacity}명, "
                                 f"{fmt_dt(start_at) if start_at else '모바시'}) · {message.jump_url}",
