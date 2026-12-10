@@ -89,7 +89,7 @@ class TestTools(commands.Cog):
         if result.promoted is not None:
             text += " 예비 1번이 참가자로 올라갔어요."
         if result.late:
-            text += " 늦은 취소로 기록됐어요."
+            text += " 늦은 취소라 가짜 참가자에게 경고 1회가 부여됐어요."
         await interaction.response.send_message(text, ephemeral=True)
         await cog.after_leave(scrim_id, uid, result)
 

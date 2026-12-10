@@ -75,7 +75,7 @@ class JoinResult:
 
 @dataclass
 class LeaveResult:
-    late: bool = False              # 늦은 취소(경고 대상)
+    late: bool = False              # 늦은 취소 → 경고 1회 부여됨
     promoted: int | None = None     # 예비에서 참가자로 올라간 사람
 
 
@@ -226,7 +226,14 @@ class ScrimStore:
                 await self.conn.execute("UPDATE scrims SET full_at = ? WHERE id = ?", (now_iso(), scrim_id))
         return JoinResult(status, position, became_full)
 
+    async def would_be_late(self, scrim_id: int, user_id: int, now: datetime | None = None) -> bool:
+        """지금 취소하면 늦은 취소(경고)인지 미리 본다. 확인 창을 띄울지 정할 때 쓴다 (저장 안 함)."""
+        scrim = await self._require(scrim_id)
+        roster = await self._roster(scrim_id)
+        return user_id in roster.participants and is_late_cancel(scrim, now or now_kst(), len(roster.reserves))
+
     async def leave(self, scrim_id: int, user_id: int, now: datetime | None = None) -> LeaveResult:
+        """참가 취소. 늦은 취소면 같은 트랜잭션에서 경고 +1 을 남긴다."""
         now = now or now_kst()
         async with self.db._tx():
             scrim = await self._require(scrim_id)
@@ -238,6 +245,12 @@ class ScrimStore:
                 raise ScrimError("이 내전에 참가하지 않았어요.")
             late = is_late_cancel(scrim, now, len(roster.reserves))
             await self._close_entry(scrim_id, user_id, "cancelled", now, late=late)
+            if late:
+                await self.conn.execute(
+                    """INSERT INTO warnings (guild_id, user_id, delta, reason, scrim_id, memo, created_at)
+                       VALUES (?, ?, 1, 'late_cancel', ?, ?, ?)""",
+                    (scrim.guild_id, user_id, scrim_id, f"{scrim.title} 시작 1시간 안 취소", now.isoformat()),
+                )
             promoted = None
             if roster.reserves:
                 promoted = roster.reserves[0]

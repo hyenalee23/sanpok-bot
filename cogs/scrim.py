@@ -5,7 +5,8 @@
 - 회원등록을 한 회원만 참가. 지인·부계정 역할은 참가 불가
 - 정원이 차면 참가자 전원 멘션 + 언제까지 모일지 안내 (처음 찼을 때 한 번)
 - 참가자가 취소하면 예비 1번이 참가자로 올라가고 DM을 받음 (DM을 막아 둔 사람은 제외)
-- 시각 지정 내전에서 시작 1시간 전부터 취소하면 늦은 취소로 기록 + 운영진 로그 (경고는 경고 기능에서 연결)
+- 시각 지정 내전에서 시작 1시간 안에 취소하고 예비가 없으면: "지금 빼면 경고 1회" 확인 창 → [경고 받고 빼기]를
+  눌러야 취소되고 경고 +1 (경고 내역 warnings 표) + 운영진 로그
 - 운영진 버튼: [모집 마감] = 팀 지명 시작(참가·취소 잠금), [내전 취소] = 경고 없이 취소
 - 버튼은 봇을 껐다 켜도 계속 동작한다 (DynamicItem)
 
@@ -140,6 +141,24 @@ class OpenScrimModal(discord.ui.Modal, title="내전 열기"):
         select = self.capacity.component
         capacity = int(select.values[0]) if select.values else 10
         await self.cog.create_scrim(interaction, self.target, capacity, self.name.value, self.start.value or "")
+
+
+class LateLeaveConfirm(discord.ui.View):
+    """늦은 취소가 될 때 한 번 더 묻는 확인 창 (본인에게만 보임)."""
+
+    def __init__(self, cog: "ScrimCog", scrim_id: int):
+        super().__init__(timeout=120)
+        self.cog, self.scrim_id = cog, scrim_id
+
+    @discord.ui.button(label="경고 받고 빼기", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction: discord.Interaction, _):
+        self.stop()
+        await self.cog.do_leave(interaction, self.scrim_id, edit=True)
+
+    @discord.ui.button(label="계속 참가하기", style=discord.ButtonStyle.secondary)
+    async def keep(self, interaction: discord.Interaction, _):
+        self.stop()
+        await interaction.response.edit_message(content="계속 참가해요. 아무것도 바뀌지 않았어요.", view=None)
 
 
 class StaffConfirm(discord.ui.View):
@@ -306,9 +325,11 @@ class ScrimCog(commands.Cog):
         if result.late:
             guild = self.bot.get_guild(scrim.guild_id)
             if guild:
+                count = await self.db.warning_count(scrim.guild_id, user_id)
                 await self.bot.send_log(
-                    guild, "⏰ 늦은 취소",
-                    f"<@{user_id}> · [{scrim.title}]({self.panel_url(scrim)}) 시작 1시간 안에 취소 (예비 없음, 경고 대상)",
+                    guild, "⏰ 늦은 취소 · 경고 +1",
+                    f"<@{user_id}> · [{scrim.title}]({self.panel_url(scrim)}) 시작 1시간 안에 취소 (예비 없음)\n"
+                    f"지금 경고 **{count}회**",
                     LogColor.ERROR,
                 )
 
@@ -344,13 +365,28 @@ class ScrimCog(commands.Cog):
 
     async def on_leave(self, interaction: discord.Interaction, scrim_id: int):
         try:
-            result = await self.store.leave(scrim_id, interaction.user.id)
+            late = await self.store.would_be_late(scrim_id, interaction.user.id)
         except ScrimError as e:
             return await interaction.response.send_message(str(e), ephemeral=True)
+        if late:
+            # 늦은 취소가 되는 경우: 바로 빼지 않고 경고 안내 + 확정 버튼
+            return await interaction.response.send_message(
+                "⚠️ **지금 빼면 경고 1회를 받아요.**\n시작 1시간 안이고 대신 들어올 예비가 없어요. 그래도 뺄까요?",
+                view=LateLeaveConfirm(self, scrim_id), ephemeral=True)
+        await self.do_leave(interaction, scrim_id)
+
+    async def do_leave(self, interaction: discord.Interaction, scrim_id: int, *, edit: bool = False):
+        """실제 참가 취소. edit=True 면 확인 창 메시지를 결과로 바꾼다."""
+        respond = interaction.response.edit_message if edit else interaction.response.send_message
+        kwargs = {"view": None} if edit else {"ephemeral": True}
+        try:
+            result = await self.store.leave(scrim_id, interaction.user.id)
+        except ScrimError as e:
+            return await respond(content=str(e), **kwargs)
         text = "참가를 취소했어요."
         if result.late:
-            text += "\n⚠️ 시작 1시간 안이고 예비가 없어서 **늦은 취소**로 기록됐어요."
-        await interaction.response.send_message(text, ephemeral=True)
+            text += "\n⚠️ 늦은 취소로 **경고 1회**가 부여됐어요."
+        await respond(content=text, **kwargs)
         await self.after_leave(scrim_id, interaction.user.id, result)
 
     # ---------------------------------------------------------------- 운영진 버튼

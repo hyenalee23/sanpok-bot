@@ -119,6 +119,30 @@ def test_late_cancel_rules(tmp_path):
             assert not r.late                                          # 1시간 1분 전은 괜찮음
             cur = await db.conn.execute("SELECT user_id FROM scrim_entries WHERE late_cancel = 1")
             assert [row[0] for row in await cur.fetchall()] == [2]
+            # 늦은 취소는 경고 1회, 경고 없는 취소는 0회
+            assert await db.warning_count(1, 2) == 1
+            assert await db.warning_count(1, 1) == 0 and await db.warning_count(1, 3) == 0
+        finally:
+            await db.close()
+    run(go())
+
+
+def test_would_be_late_preview_saves_nothing(tmp_path):
+    async def go():
+        db, store = await store_at(tmp_path)
+        try:
+            start = NOW + timedelta(minutes=30)
+            s = await store.create(1, "내전", 10, start, created_by=99)
+            for uid in range(1, 11):
+                await store.join(s.id, uid)
+            assert await store.would_be_late(s.id, 5, now=NOW) is True
+            assert await store.would_be_late(s.id, 5, now=start - timedelta(hours=2)) is False
+            assert await store.would_be_late(s.id, 99, now=NOW) is False      # 참가 안 한 사람
+            await store.join(s.id, 11)                                        # 예비가 생기면
+            assert await store.would_be_late(s.id, 5, now=NOW) is False
+            assert await store.would_be_late(s.id, 11, now=NOW) is False      # 예비 본인은 경고 없음
+            assert len((await store.roster(s.id)).participants) == 10         # 미리보기는 아무것도 안 바꿈
+            assert await db.warning_count(1, 5) == 0
         finally:
             await db.close()
     run(go())

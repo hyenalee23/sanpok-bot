@@ -183,6 +183,23 @@ MIGRATIONS: tuple[tuple[str, ...], ...] = (
         """CREATE UNIQUE INDEX idx_entries_active ON scrim_entries (scrim_id, user_id)
            WHERE status IN ('participant', 'reserve')""",
     ),
+    # 3. 경고 내역. 경고 1번 = 1줄, 지금 경고 수 = delta 합계 (지우지 않아서 언제 왜 바뀌었는지 남음)
+    (
+        """CREATE TABLE warnings (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            guild_id   INTEGER NOT NULL,
+            user_id    INTEGER NOT NULL,
+            delta      INTEGER NOT NULL CHECK (delta != 0),   -- +1 경고, -1 차감 (초기화·이전은 여러 개)
+            reason     TEXT    NOT NULL
+                       CHECK (reason IN ('late_cancel', 'manual', 'coupon', 'clear', 'migrated', 'rejoin_reset')),
+                       -- 늦은 취소 / 운영진 경고 / 경고차감권 / 운영진 해제 / 모스봇에서 옮김 / 추방 후 재입장 초기화
+            scrim_id   INTEGER,          -- 늦은 취소면 그 내전
+            memo       TEXT,
+            actor_id   INTEGER,          -- 운영진이 처리했으면 그 사람
+            created_at TEXT    NOT NULL
+        )""",
+        "CREATE INDEX idx_warnings_user ON warnings (guild_id, user_id)",
+    ),
 )
 
 
@@ -1014,3 +1031,11 @@ class Database:
             "SELECT kind, COUNT(*) AS n FROM members WHERE guild_id = ? GROUP BY kind", (guild_id,)
         )
         return {r["kind"]: r["n"] for r in await cur.fetchall()}
+
+    # ------------------------------------------------------------------ 경고
+
+    async def warning_count(self, guild_id: int, user_id: int) -> int:
+        cur = await self.conn.execute(
+            "SELECT COALESCE(SUM(delta), 0) FROM warnings WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
+        )
+        return max(0, (await cur.fetchone())[0])
