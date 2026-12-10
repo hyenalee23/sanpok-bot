@@ -116,6 +116,32 @@ def panel_view(scrim: Scrim) -> discord.ui.View | None:
     return view
 
 
+class OpenScrimModal(discord.ui.Modal, title="내전 열기"):
+    """/내전 열기 를 쓰면 뜨는 입력 창."""
+
+    name = discord.ui.TextInput(label="내전 이름", default="내전", max_length=50, placeholder="예) 정기 내전")
+    capacity = discord.ui.Label(
+        text="정원",
+        component=discord.ui.Select(options=[
+            discord.SelectOption(label="10명", value="10", description="팀장 2명 · 2팀 · 1개 조", default=True),
+            discord.SelectOption(label="20명", value="20", description="팀장 4명 · 4팀 · A조·B조"),
+        ]),
+    )
+    start = discord.ui.TextInput(
+        label="시작 시각 (비우면 모바시)", required=False, max_length=20,
+        placeholder="예) 21:30 또는 12/12 21:30 · 비우면 모이면 바로 시작",
+    )
+
+    def __init__(self, cog: "ScrimCog", target):
+        super().__init__()
+        self.cog, self.target = cog, target
+
+    async def on_submit(self, interaction: discord.Interaction):
+        select = self.capacity.component
+        capacity = int(select.values[0]) if select.values else 10
+        await self.cog.create_scrim(interaction, self.target, capacity, self.name.value, self.start.value or "")
+
+
 class StaffConfirm(discord.ui.View):
     """운영진 버튼을 눌렀을 때 한 번 더 묻는 확인 창 (본인에게만 보임)."""
 
@@ -369,16 +395,11 @@ class ScrimCog(commands.Cog):
             return channel
         return None
 
-    @group.command(name="열기", description="내전 모집을 시작합니다. 모집 포럼에 내전 글이 생겨요. (운영진)")
-    @app_commands.rename(capacity="정원", title="이름", start="시작시각", forum="포럼")
-    @app_commands.describe(capacity="10명 또는 20명", title="예: 정기 내전",
-                           start="예: 21:30 또는 12/12 21:30. 비우면 모바시(모이면 바로 시작)",
-                           forum="글을 올릴 포럼 (비우면 설정된 모집 포럼이나 지금 있는 포럼)")
-    @app_commands.choices(capacity=[app_commands.Choice(name="10명", value=10),
-                                    app_commands.Choice(name="20명", value=20)])
+    @group.command(name="열기", description="내전 모집을 시작합니다. 입력 창이 떠요. (운영진)")
+    @app_commands.rename(forum="포럼")
+    @app_commands.describe(forum="글을 올릴 포럼 (비우면 설정된 모집 포럼이나 지금 있는 포럼)")
     @staff_only()
-    async def open_scrim(self, interaction: discord.Interaction, capacity: int, title: str = "내전",
-                         start: str | None = None, forum: discord.ForumChannel | None = None):
+    async def open_scrim(self, interaction: discord.Interaction, forum: discord.ForumChannel | None = None):
         target = self.pick_target(interaction, forum)
         if target is None:
             return await interaction.response.send_message(
@@ -393,10 +414,15 @@ class ScrimCog(commands.Cog):
         if missing:
             return await interaction.response.send_message(
                 f"봇이 {target.mention}에 글을 올릴 수 없어요. ({', '.join(missing)} 권한 필요)", ephemeral=True)
+        await interaction.response.send_modal(OpenScrimModal(self, target))
+
+    async def create_scrim(self, interaction: discord.Interaction, target, capacity: int, title: str,
+                           start: str) -> None:
+        """입력 창에서 [제출]을 누르면: 내전을 만들고 포럼 글(또는 채널 메시지)로 패널을 올린다."""
         try:
-            start_at = parse_start_time(start) if start else None
+            start_at = parse_start_time(start) if start.strip() else None
         except ScrimError as e:
-            return await interaction.response.send_message(str(e), ephemeral=True)
+            return await interaction.response.send_message(f"{e}\n다시 `/내전 열기` 해 주세요.", ephemeral=True)
         await interaction.response.defer(ephemeral=True, thinking=True)
         title = title.strip()[:50] or "내전"
         scrim = await self.store.create(interaction.guild_id, title, capacity, start_at, interaction.user.id)
