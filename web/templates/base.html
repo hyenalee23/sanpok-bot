@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}롤이방 내전 보드{% endblock %}</title>
+  <link rel="icon" href="/static/img/avatar-default.png">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+  <link rel="stylesheet" href="/static/css/app.css">
+</head>
+<body>
+  <div class="stars" aria-hidden="true"></div>
+  <header class="topbar">
+    <a class="logo" href="/scrims"><img src="/static/img/logo.png" alt="롤이방" height="40"></a>
+    <nav class="tabs">
+      <a class="tab {% if tab == 'board' %}is-active{% endif %}" href="/scrims">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>
+        내전 보드</a>
+      <a class="tab {% if tab == 'records' %}is-active{% endif %}" href="/records">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"/><path d="M8 17V9M13 17V5M18 17v-6"/></svg>
+        전적</a>
+    </nav>
+    <div class="account">
+      {% if user %}
+        <img class="avatar avatar-28" src="{{ user.avatar or '/static/img/avatar-default.png' }}" alt="">
+        <span class="account-name">{{ user.name }} · {{ '운영진' if user.staff else '일반 회원' }}</span>
+        <a class="btn btn-ghost btn-s" href="/logout">로그아웃</a>
+      {% else %}
+        <a class="btn btn-primary btn-s" href="/login?next={{ path | urlencode }}">디스코드로 로그인</a>
+      {% endif %}
+    </div>
+  </header>
+  <main class="page">{% block content %}{% endblock %}</main>
+  <div id="toast" class="toast" role="status" hidden></div>
+  {% block scripts %}{% endblock %}
+</body>
+</html>

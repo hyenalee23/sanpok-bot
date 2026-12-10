@@ -5,14 +5,16 @@
 import logging
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 
 from config import config_warnings, settings
 from db import Database
+from staff import NotStaff
 
 log = logging.getLogger("sanpok")
 
-EXTENSIONS = ("cogs.points", "cogs.voice", "cogs.inventory", "cogs.shop", "cogs.ranking")
+EXTENSIONS = ("cogs.points", "cogs.voice", "cogs.inventory", "cogs.shop", "cogs.ranking", "cogs.register", "cogs.scrim")
 
 
 class SanpokBot(commands.Bot):
@@ -21,13 +23,26 @@ class SanpokBot(commands.Bot):
         intents.members = True  # 회원 목록(계정 자동 생성)·가입 이벤트용. 개발자 포털에서 켜야 함
         super().__init__(command_prefix=commands.when_mentioned, intents=intents)
         self.db = Database(settings.db_path)
+        self.web = None  # 내전 보드 웹 서버 (WEB_BASE_URL 이 있을 때만 켜짐)
 
     async def setup_hook(self) -> None:
         for warning in config_warnings:
             log.warning(".env 설정 확인: %s", warning)
         await self.db.connect()
+        self.tree.on_error = self.on_app_command_error
         for ext in EXTENSIONS:
             await self.load_extension(ext)
+        if settings.test_tools:
+            log.warning("TEST_TOOLS=1: 테스트 서버 전용 도구가 켜져 있어요. 롤이방에서는 꺼 주세요.")
+            await self.load_extension("cogs.testtools")
+        if settings.web_base_url:
+            from web.server import WebServer
+            self.web = WebServer(self)
+            try:
+                await self.web.start()
+            except OSError as e:
+                log.error("웹 서버를 켜지 못했어요 (%s:%s): %s", settings.web_host, settings.web_port, e)
+                self.web = None
 
         if settings.guild_id:
             # 특정 서버에만 등록하면 슬래시 명령어가 바로 뜸
@@ -38,6 +53,19 @@ class SanpokBot(commands.Bot):
             # 전역 등록은 반영까지 시간이 걸릴 수 있음
             synced = await self.tree.sync()
         log.info("슬래시 명령어 %d개 등록", len(synced))
+
+    async def on_app_command_error(
+        self, interaction: discord.Interaction, error: app_commands.AppCommandError
+    ) -> None:
+        """슬래시 명령어 오류. 운영진 전용 명령어를 다른 사람이 쓰면 안내만 하고, 나머지는 로그에 남긴다."""
+        if isinstance(error, NotStaff):
+            if interaction.response.is_done():
+                await interaction.followup.send(str(error), ephemeral=True)
+            else:
+                await interaction.response.send_message(str(error), ephemeral=True)
+            return
+        command = interaction.command.qualified_name if interaction.command else "?"
+        log.error("/%s 처리 중 오류", command, exc_info=error)
 
     def bonus_for(self, member: discord.Member) -> tuple[float, str | None]:
         """회원의 활동 포인트 보너스 (배율, 보너스 이름). 여러 개면 가장 높은 것 하나만.
@@ -77,6 +105,8 @@ class SanpokBot(commands.Bot):
         log.info("로그인: %s (%s)", self.user, self.user.id)
 
     async def close(self) -> None:
+        if self.web is not None:
+            await self.web.stop()
         await super().close()
         await self.db.close()
 

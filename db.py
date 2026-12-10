@@ -119,6 +119,93 @@ CREATE TABLE IF NOT EXISTS ranking_panels (
 );
 """
 
+# 번호가 붙은 DB 변경 목록. 내전 기능부터 새 표·칸은 여기 맨 뒤에 하나씩 추가한다.
+# - 한 항목 = SQL 문장 묶음(tuple). 순서대로 1번, 2번 … 이고, 이미 적용한 번호는 DB에 기록돼서 다시 실행되지 않는다
+# - 이미 들어간 항목은 절대 고치거나 지우지 않는다 (운영 중인 DB와 어긋남). 바꿀 게 있으면 새 항목을 추가
+# - 적용 전에 DB 파일을 '<DB 파일>.before-v<번호>.bak' 으로 자동 백업한다
+MIGRATIONS: tuple[tuple[str, ...], ...] = (
+    # 1. 회원정보 (회원등록 이전). 회원 1명 = 1줄
+    (
+        """CREATE TABLE members (
+            guild_id      INTEGER NOT NULL,
+            user_id       INTEGER NOT NULL,
+            kind          TEXT    NOT NULL CHECK (kind IN ('member', 'friend', 'alt')),  -- 회원 / 지인 / 부계정
+            riot_name     TEXT,             -- Riot ID 닉네임 부분 (회원만). 예: Hide on bush
+            riot_tag      TEXT,             -- Riot ID 태그 부분 (회원만). 예: KR1
+            tier          TEXT,             -- I B S G P E D / M1 M2 … / GM / C (회원만)
+            main_line     TEXT,             -- TOP JG MID AD SUP ALL (회원만)
+            sub_line      TEXT,             -- 부라인. 없으면 NULL
+            linked_name   TEXT,             -- 지인: 소개해준 회원 이름 / 부계정: 본계정 이름
+            nickname      TEXT    NOT NULL, -- 등록할 때 만든 서버 닉네임
+            source        TEXT    NOT NULL CHECK (source IN ('panel', 'migration')),  -- 등록 패널 / 기존 닉네임 옮김
+            registered_at TEXT    NOT NULL,
+            updated_at    TEXT    NOT NULL,
+            PRIMARY KEY (guild_id, user_id)
+        )""",
+    ),
+    # 2. 내전 + 참가 명단 (디스코드 내전 모집)
+    (
+        """CREATE TABLE scrims (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            guild_id     INTEGER NOT NULL,
+            title        TEXT    NOT NULL,
+            capacity     INTEGER NOT NULL CHECK (capacity IN (10, 20)),       -- 정원
+            start_mode   TEXT    NOT NULL CHECK (start_mode IN ('mobashi', 'scheduled')),  -- 모바시 / 시각 지정
+            start_at     TEXT,             -- 시각 지정 내전의 시작 시각 (모바시는 NULL)
+            status       TEXT    NOT NULL DEFAULT 'recruiting'
+                         CHECK (status IN ('recruiting', 'locked', 'finished', 'cancelled')),
+                         -- 모집 중 / 팀 지명 시작(참가·취소 잠금) / 종료 / 운영진 취소
+            channel_id   INTEGER,          -- 모집 패널 위치
+            message_id   INTEGER,
+            created_by   INTEGER NOT NULL,
+            created_at   TEXT    NOT NULL,
+            full_at      TEXT,             -- 처음 정원이 찬 시각 (모바시 집합 시각 계산, 멘션은 한 번만)
+            locked_at    TEXT,
+            closed_at    TEXT,             -- 종료·취소 시각
+            closed_by    INTEGER
+        )""",
+        "CREATE INDEX idx_scrims_status ON scrims (guild_id, status)",
+        """CREATE TABLE scrim_entries (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            scrim_id     INTEGER NOT NULL REFERENCES scrims (id),
+            user_id      INTEGER NOT NULL,   -- 음수 = 테스트용 가짜 참가자
+            status       TEXT    NOT NULL
+                         CHECK (status IN ('participant', 'reserve', 'cancelled', 'removed')),
+                         -- 참가자 / 예비 / 본인 취소 / 운영진 교체로 제외
+            joined_at    TEXT    NOT NULL,
+            left_at      TEXT,
+            late_cancel  INTEGER NOT NULL DEFAULT 0,   -- 늦은 취소(경고 대상)였는지
+            promoted_at  TEXT,                         -- 예비에서 참가자로 올라간 시각
+            actor_id     INTEGER                       -- 운영진이 처리했으면 그 사람
+        )""",
+        "CREATE INDEX idx_entries_scrim ON scrim_entries (scrim_id, status, id)",
+        # 한 내전에 같은 사람이 참가자·예비로 두 번 들어갈 수 없음 (취소 후 다시 참가는 가능)
+        """CREATE UNIQUE INDEX idx_entries_active ON scrim_entries (scrim_id, user_id)
+           WHERE status IN ('participant', 'reserve')""",
+    ),
+    # 3. 경고 내역. 경고 1번 = 1줄, 지금 경고 수 = delta 합계 (지우지 않아서 언제 왜 바뀌었는지 남음)
+    (
+        """CREATE TABLE warnings (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            guild_id   INTEGER NOT NULL,
+            user_id    INTEGER NOT NULL,
+            delta      INTEGER NOT NULL CHECK (delta != 0),   -- +1 경고, -1 차감 (초기화·이전은 여러 개)
+            reason     TEXT    NOT NULL
+                       CHECK (reason IN ('late_cancel', 'manual', 'coupon', 'clear', 'migrated', 'rejoin_reset')),
+                       -- 늦은 취소 / 운영진 경고 / 경고차감권 / 운영진 해제 / 모스봇에서 옮김 / 추방 후 재입장 초기화
+            scrim_id   INTEGER,          -- 늦은 취소면 그 내전
+            memo       TEXT,
+            actor_id   INTEGER,          -- 운영진이 처리했으면 그 사람
+            created_at TEXT    NOT NULL
+        )""",
+        "CREATE INDEX idx_warnings_user ON warnings (guild_id, user_id)",
+    ),
+)
+
+
+class DatabaseTooNew(Exception):
+    """DB가 이 프로그램보다 새 버전일 때 (예: 새 버전을 돌렸다가 예전 코드로 되돌린 경우)."""
+
 
 def now_kst() -> datetime:
     return datetime.now(KST).replace(microsecond=0)
@@ -188,6 +275,27 @@ class InventoryUse:
 
 
 @dataclass
+class Member:
+    guild_id: int
+    user_id: int
+    kind: str              # member / friend / alt
+    riot_name: str | None
+    riot_tag: str | None
+    tier: str | None
+    main_line: str | None
+    sub_line: str | None
+    linked_name: str | None
+    nickname: str
+    source: str            # panel / migration
+    registered_at: str
+    updated_at: str
+
+    @property
+    def riot_id(self) -> str | None:
+        return f"{self.riot_name}#{self.riot_tag}" if self.riot_name and self.riot_tag else None
+
+
+@dataclass
 class RoleGrant:
     guild_id: int
     user_id: int
@@ -208,6 +316,39 @@ class Database:
         self.conn.row_factory = aiosqlite.Row
         await self.conn.executescript(SCHEMA)
         await self._migrate()
+        await self.apply_migrations()
+
+    async def schema_version(self) -> int:
+        cur = await self.conn.execute("PRAGMA user_version")
+        return (await cur.fetchone())[0]
+
+    async def apply_migrations(self, migrations: tuple[tuple[str, ...], ...] | None = None) -> int:
+        """아직 적용하지 않은 번호의 DB 변경을 차례로 적용한다. 적용한 개수를 돌려준다.
+
+        각 번호는 한 트랜잭션으로 실행돼서, 중간에 실패하면 그 번호는 통째로 취소된다.
+        """
+        migrations = MIGRATIONS if migrations is None else migrations
+        current = await self.schema_version()
+        if current > len(migrations):
+            raise DatabaseTooNew(
+                f"DB 버전({current})이 이 프로그램이 아는 버전({len(migrations)})보다 높아요. "
+                "최신 코드로 실행하거나, 백업 파일로 되돌려 주세요."
+            )
+        pending = range(current, len(migrations))
+        if pending and self.path != ":memory:":
+            await self._backup(f"{self.path}.before-v{current + 1}.bak")
+        for index in pending:
+            async with self._tx():
+                for statement in migrations[index]:
+                    await self.conn.execute(statement)
+                # PRAGMA 는 ? 자리표시를 못 써서 숫자를 직접 넣는다 (정수만 들어감)
+                await self.conn.execute(f"PRAGMA user_version = {int(index + 1)}")
+        return len(pending)
+
+    async def _backup(self, target_path: str) -> None:
+        """지금 DB를 파일 하나로 복사한다 (봇이 켜져 있어도 안전한 SQLite 백업 기능 사용)."""
+        async with aiosqlite.connect(target_path) as target:
+            await self.conn.backup(target)
 
     async def _migrate(self) -> None:
         cur = await self.conn.execute("PRAGMA table_info(accounts)")
@@ -816,3 +957,94 @@ class Database:
                 "UPDATE role_grants SET notified = 1 WHERE guild_id = ? AND user_id = ? AND role_id = ?",
                 (guild_id, user_id, role_id),
             )
+
+    # ------------------------------------------------------------------ 회원정보 (회원등록)
+
+    _MEMBER_COLS = (
+        "guild_id, user_id, kind, riot_name, riot_tag, tier, main_line, sub_line, "
+        "linked_name, nickname, source, registered_at, updated_at"
+    )
+
+    async def save_member(self, guild_id: int, user_id: int, reg, source: str) -> None:
+        """등록 정보를 저장한다. 이미 있으면 새 정보로 바꾸고, 처음 등록한 시각은 그대로 둔다.
+
+        reg = registration.Registration (오류 없는 것)
+        """
+        now = now_iso()
+        async with self._tx():
+            await self.conn.execute(
+                f"""INSERT INTO members ({self._MEMBER_COLS})
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (guild_id, user_id) DO UPDATE SET
+                        kind = excluded.kind, riot_name = excluded.riot_name, riot_tag = excluded.riot_tag,
+                        tier = excluded.tier, main_line = excluded.main_line, sub_line = excluded.sub_line,
+                        linked_name = excluded.linked_name, nickname = excluded.nickname,
+                        source = excluded.source, updated_at = excluded.updated_at""",
+                (guild_id, user_id, reg.kind, reg.riot_name, reg.riot_tag, reg.tier, reg.main_line,
+                 reg.sub_line, reg.linked_name, reg.nickname, source, now, now),
+            )
+
+    async def import_members(self, guild_id: int, items: list[tuple[int, object]]) -> int:
+        """기존 닉네임에서 읽은 회원을 한 번에 저장한다. 이미 DB에 있는 사람은 건너뛴다.
+
+        items = [(user_id, Registration), ...]. 새로 저장한 수를 돌려준다.
+        """
+        now = now_iso()
+        added = 0
+        async with self._tx():
+            for user_id, reg in items:
+                cur = await self.conn.execute(
+                    f"""INSERT OR IGNORE INTO members ({self._MEMBER_COLS})
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'migration', ?, ?)""",
+                    (guild_id, user_id, reg.kind, reg.riot_name, reg.riot_tag, reg.tier, reg.main_line,
+                     reg.sub_line, reg.linked_name, reg.nickname, now, now),
+                )
+                added += cur.rowcount
+        return added
+
+    async def get_member(self, guild_id: int, user_id: int) -> Member | None:
+        cur = await self.conn.execute(
+            f"SELECT {self._MEMBER_COLS} FROM members WHERE guild_id = ? AND user_id = ?",
+            (guild_id, user_id),
+        )
+        row = await cur.fetchone()
+        return Member(**dict(row)) if row else None
+
+    async def get_members(self, guild_id: int, user_ids: list[int]) -> dict[int, Member]:
+        """여러 명의 회원정보를 한 번에. 등록 안 된 사람은 빠진다."""
+        if not user_ids:
+            return {}
+        marks = ",".join("?" * len(user_ids))
+        cur = await self.conn.execute(
+            f"SELECT {self._MEMBER_COLS} FROM members WHERE guild_id = ? AND user_id IN ({marks})",
+            (guild_id, *user_ids),
+        )
+        return {r["user_id"]: Member(**dict(r)) for r in await cur.fetchall()}
+
+    async def member_ids(self, guild_id: int) -> set[int]:
+        cur = await self.conn.execute("SELECT user_id FROM members WHERE guild_id = ?", (guild_id,))
+        return {r["user_id"] for r in await cur.fetchall()}
+
+    async def count_members(self, guild_id: int) -> dict[str, int]:
+        """종류별 등록 인원. 예: {'member': 120, 'friend': 8, 'alt': 3}"""
+        cur = await self.conn.execute(
+            "SELECT kind, COUNT(*) AS n FROM members WHERE guild_id = ? GROUP BY kind", (guild_id,)
+        )
+        return {r["kind"]: r["n"] for r in await cur.fetchall()}
+
+    # ------------------------------------------------------------------ 경고
+
+    async def recent_warnings(self, guild_id: int, user_id: int, limit: int = 4) -> list[dict]:
+        """최근 경고 내역 (새 것부터). 각 줄: delta, reason, memo, scrim_id, actor_id, created_at"""
+        cur = await self.conn.execute(
+            """SELECT delta, reason, memo, scrim_id, actor_id, created_at FROM warnings
+               WHERE guild_id = ? AND user_id = ? ORDER BY id DESC LIMIT ?""",
+            (guild_id, user_id, limit),
+        )
+        return [dict(r) for r in await cur.fetchall()]
+
+    async def warning_count(self, guild_id: int, user_id: int) -> int:
+        cur = await self.conn.execute(
+            "SELECT COALESCE(SUM(delta), 0) FROM warnings WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
+        )
+        return max(0, (await cur.fetchone())[0])
