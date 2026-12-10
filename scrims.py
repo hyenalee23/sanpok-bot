@@ -84,6 +84,8 @@ class LeaveResult:
 def parse_start_time(text: str, now: datetime | None = None) -> datetime:
     """'21:30' / '2130' / '12/12 21:30' → 한국 시각. 날짜가 없으면 오늘, 이미 지났으면 내일.
 
+    날짜 없이 '10:30' 처럼 적었는데 오전 10:30 은 지났고 오후 10:30 은 아직이면 오늘 22:30 으로 본다.
+
     지난 시각이면 ScrimError.
     """
     now = now or now_kst()
@@ -102,6 +104,11 @@ def parse_start_time(text: str, now: datetime | None = None) -> datetime:
                 start = start.replace(year=now.year + 1)
         else:
             start = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            if start <= now and 1 <= hour <= 11:
+                # '10:30' 처럼 12시간 표기로 적은 경우: 오늘 오후(22:30)가 아직 안 지났으면 그쪽으로
+                evening = start + timedelta(hours=12)
+                if evening > now:
+                    start = evening
             if start <= now:
                 start += timedelta(days=1)
     except ValueError:

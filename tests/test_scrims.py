@@ -26,6 +26,9 @@ async def store_at(tmp_path):
     ("21:30", datetime(2026, 12, 10, 21, 30, tzinfo=KST)),
     ("2130", datetime(2026, 12, 10, 21, 30, tzinfo=KST)),
     ("19:00", datetime(2026, 12, 11, 19, 0, tzinfo=KST)),     # 이미 지났으면 내일
+    ("10:30", datetime(2026, 12, 10, 22, 30, tzinfo=KST)),    # 오전은 지났고 오후 10:30 은 아직 → 오늘 밤
+    ("8:00", datetime(2026, 12, 11, 8, 0, tzinfo=KST)),       # 오후 8시도 지났으면 내일 아침
+    ("00:30", datetime(2026, 12, 11, 0, 30, tzinfo=KST)),
     ("12/12 21:30", datetime(2026, 12, 12, 21, 30, tzinfo=KST)),
     ("1/3 20:00", datetime(2027, 1, 3, 20, 0, tzinfo=KST)),    # 12월에 1월이면 내년
 ])
