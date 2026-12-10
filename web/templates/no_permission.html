@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="center-card">
+  <img class="hero-char" src="/static/img/avatar-default.png" alt="">
+  <h1 class="title-m">편집 권한이 없어요</h1>
+  <p class="body-s text-accent">아직 운영진만 들어갈 수 있는 행성이에요 🌙</p>
+  <p class="caption text-secondary">내전 보드 편집은 서버의 운영진 역할이 있는 사람만 할 수 있어요.<br>보기 모드로는 계속 볼 수 있어요.</p>
+  <div class="btn-row">
+    <a class="btn btn-primary btn-s" href="{{ view_url }}">보기 모드로 계속</a>
+    <a class="btn btn-secondary btn-s" href="/logout">다른 계정으로 로그인</a>
+  </div>
+</div>
+{% endblock %}

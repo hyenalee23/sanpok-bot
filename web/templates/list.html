@@ -1,0 +1,58 @@
+{% extends "base.html" %}
+{% block content %}
+<h1 class="title-l">내전 보드</h1>
+<p class="body-s text-secondary page-desc">진행 중인 내전과 지난 내전 기록이에요. 로그인 없이 볼 수 있어요.</p>
+
+<h2 class="section-title">진행 중 <span class="count">{{ cards | length }}</span></h2>
+{% if cards %}
+<div class="card-grid">
+  {% for c in cards %}
+  <article class="scrim-card {% if loop.first %}is-featured{% endif %}">
+    <div class="scrim-card-head">
+      <h3 class="title-m">{{ c.title }}</h3>
+      <span class="chip chip-{{ 'accent' if c.status == 'locked' else 'neutral' }}"><i class="dot"></i>{{ c.statusLabel }}</span>
+    </div>
+    <p class="body-s text-secondary">{{ c.when }}</p>
+    <dl class="kv">
+      <dt>지금 단계</dt><dd>{{ c.stage }}</dd>
+      <dt>팀장</dt><dd>{{ c.captains }}</dd>
+    </dl>
+    <a class="btn {{ 'btn-primary' if loop.first else 'btn-secondary' }} btn-s" href="/scrims/{{ c.id }}">보드 열기</a>
+  </article>
+  {% endfor %}
+</div>
+{% else %}
+<div class="empty-box">
+  <img class="empty-char" src="/static/img/avatar-default.png" alt="">
+  <p class="title-s">지금 열린 내전이 없어요</p>
+  <p class="body-s text-secondary">디스코드 모집 포럼에서 내전이 열리면 여기에 나와요.</p>
+</div>
+{% endif %}
+
+<h2 class="section-title">지난 내전 <span class="count">{{ total }}</span></h2>
+<div class="table-wrap">
+  <table class="table">
+    <thead><tr><th>날짜</th><th>내전</th><th>인원</th><th>결과</th><th></th></tr></thead>
+    <tbody>
+      {% for r in past %}
+      <tr>
+        <td class="text-secondary">{{ r.date }}</td>
+        <td class="strong">{{ r.title }}</td>
+        <td>{{ r.capacity }}명</td>
+        <td>{% if r.cancelled %}<span class="chip chip-neutral">취소됨</span>{% else %}<span class="text-tertiary">결과 입력 전</span>{% endif %}</td>
+        <td class="right"><a class="link-subtle" href="/scrims/{{ r.id }}">{% if r.cancelled %}보드 보기{% else %}결과 보기{% endif %} →</a></td>
+      </tr>
+      {% else %}
+      <tr><td colspan="5" class="text-tertiary center">아직 지난 내전이 없어요.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% if pages > 1 %}
+<nav class="pager">
+  {% if page > 1 %}<a href="?page={{ page - 1 }}">‹</a>{% endif %}
+  {% for p in range(1, pages + 1) %}<a href="?page={{ p }}" class="{{ 'is-current' if p == page }}">{{ p }}</a>{% endfor %}
+  {% if page < pages %}<a href="?page={{ page + 1 }}">›</a>{% endif %}
+</nav>
+{% endif %}
+{% endblock %}

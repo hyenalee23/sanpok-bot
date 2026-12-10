@@ -61,6 +61,12 @@ class Settings:
     test_tools: bool                # 테스트 서버 전용 도구(가짜 참가자 채우기 등)를 켤지. 롤이방에서는 0
     scrim_forum_channel_id: int     # 내전 모집 포럼 채널. 내전마다 이 포럼에 글이 하나씩 생김
     warning_channel_id: int         # 경고 공개 채널. 경고가 생기면 여기에 공지 (비우면 공지 안 함)
+    # 웹 (내전 보드). WEB_BASE_URL 이 비어 있으면 웹을 켜지 않음
+    web_base_url: str               # 바깥에서 들어오는 주소. 예: https://lolibang.duckdns.org
+    web_host: str                   # 웹 서버가 열리는 곳. Caddy 를 쓰면 127.0.0.1 그대로
+    web_port: int
+    discord_client_secret: str      # 디스코드 로그인용 (개발자 포털 → OAuth2 → Client Secret)
+    web_session_secret: str         # 로그인 쿠키 서명용 아무 긴 글자. 비우면 봇을 켤 때마다 다시 로그인해야 함
     # 회원등록 (ghost-bot 에서 이전. ghost-bot .env 와 같은 값)
     member_role_id: int             # 회원등록 때 주는 역할
     friend_role_id: int             # 지인등록 때 주는 역할
@@ -88,6 +94,11 @@ settings = Settings(
     test_tools=_int("TEST_TOOLS", 0) != 0,
     scrim_forum_channel_id=_int("SCRIM_FORUM_CHANNEL_ID", 0),
     warning_channel_id=_int("WARNING_CHANNEL_ID", 0),
+    web_base_url=os.getenv("WEB_BASE_URL", "").strip().rstrip("/"),
+    web_host=os.getenv("WEB_HOST", "127.0.0.1").strip() or "127.0.0.1",
+    web_port=_int("WEB_PORT", 8080),
+    discord_client_secret=os.getenv("DISCORD_CLIENT_SECRET", "").strip(),
+    web_session_secret=os.getenv("WEB_SESSION_SECRET", "").strip(),
     member_role_id=_int("MEMBER_ROLE_ID", 0),
     friend_role_id=_int("FRIEND_ROLE_ID", 0),
     alt_role_id=_int("ALT_ROLE_ID", 0),
@@ -107,3 +118,8 @@ settings = Settings(
 
 if not settings.staff_role_ids:
     config_warnings.append("STAFF_ROLE_IDS 가 비어 있어서 아무도 운영진 명령어(내전 등)를 쓸 수 없어요.")
+
+if settings.web_base_url and not settings.discord_client_secret:
+    config_warnings.append("DISCORD_CLIENT_SECRET 이 비어 있어서 웹에서 디스코드 로그인을 할 수 없어요. (보기는 돼요)")
+if settings.web_base_url and not settings.web_session_secret:
+    config_warnings.append("WEB_SESSION_SECRET 이 비어 있어서 봇을 다시 켜면 웹 로그인이 풀려요.")

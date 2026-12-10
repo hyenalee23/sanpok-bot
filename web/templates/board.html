@@ -1,0 +1,50 @@
+{% extends "base.html" %}
+{% block title %}{{ state.title }} · 롤이방 내전 보드{% endblock %}
+{% block content %}
+<div class="board-head">
+  <div>
+    <div class="board-title-row">
+      <h1 class="title-l" id="b-title">{{ state.title }}</h1>
+      <span class="chip chip-neutral" id="b-status">{{ state.statusLabel }}</span>
+    </div>
+    <p class="body-s text-secondary" id="b-when">{{ state.when }} · {{ state.capacity }}명</p>
+  </div>
+  <button class="btn btn-secondary btn-s" id="copy-link" data-url="{{ share_url }}">
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></svg>
+    링크 복사</button>
+</div>
+
+<div class="notice">
+  <span>👀</span>
+  {% if user and user.staff %}
+    보기 화면이에요. 팀장 선택·팀 편성 같은 편집 기능은 다음 업데이트에서 열려요. 화면은 실시간으로 갱신돼요.
+  {% else %}
+    보기 전용 화면이에요. 운영진은 디스코드로 로그인하면 편집할 수 있어요. 화면은 실시간으로 갱신돼요.
+  {% endif %}
+</div>
+
+<ol class="steps" id="b-steps"></ol>
+
+<div class="board-layout">
+  <section class="panel">
+    <div class="panel-head">
+      <div>
+        <h2 class="title-m" id="b-section-title">참가자</h2>
+        <p class="body-s text-secondary" id="b-section-desc"></p>
+      </div>
+      <span class="chip chip-accent" id="b-count"></span>
+    </div>
+    <div class="player-grid" id="b-participants"></div>
+  </section>
+  <aside class="panel reserve-panel">
+    <h2 class="title-s" id="b-reserve-title">예비 목록</h2>
+    <p class="caption text-secondary">팀 편성 단계부터 예비 인원과 교체할 수 있어요.</p>
+    <ol class="reserve-list" id="b-reserves"></ol>
+  </aside>
+</div>
+<p class="live-status caption text-tertiary" id="live">실시간 연결 중…</p>
+{% endblock %}
+{% block scripts %}
+<script id="initial-state" type="application/json">{{ state | tojson }}</script>
+<script src="/static/js/board.js"></script>
+{% endblock %}

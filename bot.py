@@ -23,6 +23,7 @@ class SanpokBot(commands.Bot):
         intents.members = True  # 회원 목록(계정 자동 생성)·가입 이벤트용. 개발자 포털에서 켜야 함
         super().__init__(command_prefix=commands.when_mentioned, intents=intents)
         self.db = Database(settings.db_path)
+        self.web = None  # 내전 보드 웹 서버 (WEB_BASE_URL 이 있을 때만 켜짐)
 
     async def setup_hook(self) -> None:
         for warning in config_warnings:
@@ -34,6 +35,14 @@ class SanpokBot(commands.Bot):
         if settings.test_tools:
             log.warning("TEST_TOOLS=1: 테스트 서버 전용 도구가 켜져 있어요. 롤이방에서는 꺼 주세요.")
             await self.load_extension("cogs.testtools")
+        if settings.web_base_url:
+            from web.server import WebServer
+            self.web = WebServer(self)
+            try:
+                await self.web.start()
+            except OSError as e:
+                log.error("웹 서버를 켜지 못했어요 (%s:%s): %s", settings.web_host, settings.web_port, e)
+                self.web = None
 
         if settings.guild_id:
             # 특정 서버에만 등록하면 슬래시 명령어가 바로 뜸
@@ -96,6 +105,8 @@ class SanpokBot(commands.Bot):
         log.info("로그인: %s (%s)", self.user, self.user.id)
 
     async def close(self) -> None:
+        if self.web is not None:
+            await self.web.stop()
         await super().close()
         await self.db.close()
 

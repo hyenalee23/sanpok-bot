@@ -172,6 +172,19 @@ class ScrimStore:
         )
         return [Scrim(**dict(r)) for r in await cur.fetchall()]
 
+    async def past_scrims(self, guild_id: int, offset: int = 0, limit: int = 10) -> tuple[list[Scrim], int]:
+        """끝났거나 취소된 내전 (최근 것부터)과 전체 개수."""
+        cur = await self.conn.execute(
+            f"""SELECT {_COLS} FROM scrims WHERE guild_id = ? AND status IN ('finished', 'cancelled')
+                ORDER BY COALESCE(start_at, created_at) DESC, id DESC LIMIT ? OFFSET ?""",
+            (guild_id, limit, offset),
+        )
+        rows = [Scrim(**dict(r)) for r in await cur.fetchall()]
+        cur = await self.conn.execute(
+            "SELECT COUNT(*) FROM scrims WHERE guild_id = ? AND status IN ('finished', 'cancelled')", (guild_id,)
+        )
+        return rows, (await cur.fetchone())[0]
+
     async def set_message(self, scrim_id: int, channel_id: int, message_id: int) -> None:
         async with self.db._tx():
             await self.conn.execute("UPDATE scrims SET channel_id = ?, message_id = ? WHERE id = ?",

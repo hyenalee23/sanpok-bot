@@ -2,3 +2,4 @@ discord.py>=2.6,<3
 aiosqlite>=0.20
 python-dotenv>=1.0
 tzdata>=2024.1  # Windows 에는 시간대(Asia/Seoul) 정보가 없어서 필요
+jinja2>=3.1          # 웹 화면 틀

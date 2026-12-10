@@ -246,6 +246,9 @@ class ScrimCog(commands.Cog):
                     embed=await self.build_embed(scrim), view=panel_view(scrim))
             except discord.HTTPException as e:
                 log.warning("내전 #%s 패널 갱신 실패: %s", scrim_id, e)
+        web = getattr(self.bot, "web", None)
+        if web is not None:
+            await web.notify(scrim_id)
 
     async def panel_channel(self, scrim: Scrim):
         """패널이 있는 채널(포럼 글 또는 텍스트 채널). 오래돼서 보관된 포럼 글은 다시 꺼낸다."""
